@@ -266,7 +266,7 @@ def output_schema(actions):
 
 def predict(endpoint, row):
     actions, instruction = decision_contract(row)
-    fields = {key: row[key] for key in ('keys', 'context', 'memory', 'selected', 'focus') if key in row}
+    fields = {key: row[key] for key in ('keys', 'context', 'memory', 'selected', 'focus', 'selected_spans') if key in row}
 
     def post(path, payload):
         request = Request(endpoint.rstrip('/') + path, data=json.dumps(payload).encode(),
@@ -296,8 +296,11 @@ def predict(endpoint, row):
             result = chat(PROMPT + '\n' + instruction, fields, output_schema(actions), 'ime_decision')
         elif mode == 'ranked':
             result = ranked(post, chat, fields, PROMPT, actions, instruction)
+        elif mode == 'structured':
+            from structured_search import structured
+            result = structured(post, fields, actions)
         else:
-            raise ValueError('IME_DECODER must be hint, ranked or direct')
+            raise ValueError('IME_DECODER must be hint, ranked, direct or structured')
     return {**result, 'id': row['id']}
 
 

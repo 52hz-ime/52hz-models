@@ -55,7 +55,8 @@ help:
 	  'make infer                  从 REQUESTS 读取，向 RESPONSES 写入模型响应' \
 	  'make score RESPONSES=FILE   为已有的模型响应 JSONL 评分' \
 	  'make benchmark MODEL=27b    运行生成的 benchmark（BENCHMARK_CASES=... 指定用例，需先 make serve）' \
-	  'make ... DECODER=ranked     生成、分叉、裁判的解码器，有歧义时追问（默认 hint：单次直出加校验和修复，不追问；另有 direct）'
+	  'make ... DECODER=ranked     生成、分叉、裁判的解码器，有歧义时追问（默认 hint：单次直出加校验和修复，不追问；另有 direct）' \
+	  'make ... DECODER=structured 带权输入对齐和 Token Beam Search 的实验原型'
 
 prepare:
 	@test -n "$(HF_FILE)" || { echo 'MODEL must be 2b or 27b' >&2; exit 2; }

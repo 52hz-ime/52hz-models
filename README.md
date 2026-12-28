@@ -44,6 +44,53 @@ make stop
 
 浏览器回归：先 `make web-build`，首次测试时在 `web` 目录运行 `npx playwright install chromium`，再从仓库根目录运行 `make web-test`。用例会启动临时 Web 端口、模拟模型响应，不需要 GPU。
 
+## 结构化解码原型
+
+使用已有 llama.cpp 服务运行整段带权搜索。实验入口为
+
+```bash
+make infer DECODER=structured PORT=8092 WORKERS=1 REQUESTS=/tmp/52hz-requests.jsonl RESPONSES=/tmp/52hz-structured.jsonl
+make web DECODER=structured PORT=8092
+```
+
+输入图保留多种音节边界、读音和错误解释。搜索按模型 Token 扩展，每次扩展更新字符与原始按键的对齐，累计原始语言 log probability 和输入错误代价。候选在结束时计入 EOS 分数，按联合分数排序。语言模型提示词使用上下文和记忆，原始按键参与输入图评分。评测请求仅携带实际可用信息。
+
+当前支持漏键、多键、重复、替换、相邻键、音节内字符交换、口音合并及句尾截断。数字、大小写英文和标点有字面路径，小写英文需要在上下文或记忆中出现。输入图使用 QWERTY 代价。空格返回首选，输入事件返回预览，More 从完整候选的对齐区间提取局部选项。选择后重评沿用现有事件契约。
+
+重复按键片段可以通过请求字段 selected_spans 指定位置。例如第二次 lixin 的选择可以写为
+
+```json
+{"keys":"lixinlixin","selected_spans":[{"start":5,"end":10,"text":"李鑫"}]}
+```
+
+唯一子串仍兼容 selected 字段。More 重新打开当前片段时会解除该片段的既有选择约束，其他片段继续保留。
+
+可用环境变量调整搜索预算。
+
+| 变量 | 默认值 | 含义 |
+| --- | --- | --- |
+| IME_STRUCTURED_BEAM | 4 | 每轮保留的 Token 前缀数 |
+| IME_STRUCTURED_ERRORS | 4 | 搜索期间最多错误操作数 |
+| IME_STRUCTURED_INPUT_WEIGHT | 4 | 输入错误代价的权重 |
+| IME_STRUCTURED_PROBABILITIES | 256 | 首次读取的候选 Token 数，不足时扩大 |
+| IME_STRUCTURED_MAX_CALLS | 128 | 每条输入最多评分请求数 |
+| IME_STRUCTURED_MAX_STEPS | 128 | 最多 Token 扩展轮数 |
+
+完成路径还需满足现有 max(2, round(0.3 × 汉字数)) 错误额度。search 返回完整候选、按键区间、错误操作、输入代价、语言分数、EOS 分数、调用数及 limited 标记。最终文本和对齐都保留最佳路径，剪枝使用输入进度归一化的启发式，分数及分差尚未进行置信度校准。当前空格提交首选，自动歧义询问仍待实现。
+
+本原型通过 HTTP 逐前缀评分，长句可能达到调用预算。后续需要批量评分、多分支 KV Cache、逐键增量、跨音节字符交换和音节块转置。读音约束只允许当前词典支持的汉字，用户词汇及设备配置还需要扩展。
+
+2026-12-29 在本机 RTX 3090、Qwen3.8-27B Q4_K_M、单槽位上完成 8 条人工功能用例对照。结构化首选正确 8/8，hint 正确 7/8，中位耗时分别为 5262.5 ms 和 201 ms，结构化最大耗时为 15680 ms。输入错误权重 4 根据开户和开会两例调试选定，这两例包含在功能集里。该组用于检查端到端行为。详细耗时和输出保存在 runs/structured-prototype-20261229/。300 条已有带噪试跑集的实际输入图覆盖为 243/300，其中 15 条干净输入及所有单错用例均被覆盖。2 至 4 错样例均覆盖，5 错以上大部分被默认 4 次错误预算挡住。
+
+随后按文件顺序抽测 trial-300 的前 6 条语料用例，两种解码器首选均正确 1/6。结构化搜索 4/6 达到调用预算，2/6 返回无完整结果，中位 14515.5 ms，最大 23946 ms；hint 中位 429 ms。结构化搜索的正确全文进池为 1/6。该结果表明当前 Beam 剪枝、语言模型提示和评分仍有明显缺陷，人工功能用例的通过情况尚未推广到实际语料。完整结果在 runs/structured-trial6-20261229/。
+
+使用实际输入图复测覆盖率，以及导出盲测请求后逐条比较 hint 和 structured，可以运行
+
+```bash
+uv run python experiments/structured_decoding.py /data/52hz-eval/build/benchmark/iteration-003/trial-300.jsonl runs/structured-coverage-new --coverage-only
+uv run python experiments/structured_decoding.py /data/52hz-eval/build/benchmark/iteration-003/trial-300.jsonl runs/structured-ab-new --endpoint http://127.0.0.1:8092 --limit 6
+```
+
 ## 选型回归用例
 
 默认解码器是 `DECODER=hint`：模型提出一句文字，规则检查它，对不上再做有限的修复，不追问。算法见 52hz-docs 的[解码算法](../52hz-docs/docs/decoding-algorithm.md)。
@@ -60,7 +107,7 @@ make stop
 
 裁决器读完整候选、原始按键、上下文、记忆和已选译文，返回候选编号而非另写文本。候选池默认不弹给用户；`type` 只能预览，空格后有实质歧义才询问，`More` 必须查看指定片段。无合法候选或缺少有效局部选项时保留输入，不强行提交。`responses.jsonl` 和 Web 调用记录的 `search` 字段可检查生成顺序、最终选择和两个阶段的毫秒耗时。排在首选后的候选仅为备选，不代表概率排序。
 
-`DECODER=direct` 是最早的一次生成，用 `make eval DECODER=direct` 复测。三种解码器用同一台模型服务，加 `DECODER=...` 即可切换，不需要重新下载模型。Web 实验台也读同一个 `DECODER`，切换后重启 `make web`。`make smoke` 仍是单请求连接检查。
+`DECODER=direct` 是最早的一次生成，用 `make eval DECODER=direct` 复测。这些解码器用同一台模型服务，加 `DECODER=...` 即可切换，不需要重新下载模型。Web 实验台也读同一个 `DECODER`，切换后重启 `make web`。`make smoke` 仍是单请求连接检查。
 
 `make eval` 一次完成请求导出、逐条推理和评分。每次运行打印新的 `runs/<时间>-<随机后缀>/` 目录，不覆盖旧结果：
 

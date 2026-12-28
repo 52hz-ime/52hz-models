@@ -71,6 +71,41 @@ test('space asks one question at a time and commits after the last answer', asyn
   assert.equal(await page.locator('#document').innerText(), '找李鑫开户');
 });
 
+test('structured search metadata validates and remains visible in the response log', async run => {
+  const rawKeys = 'wolaishishilianhesouduosuanfahaobuahaoyong';
+  const translation = '我来试试联合搜索算法好不好用';
+  const trace = { method: 'structured', pool: [translation], model_calls: 128, steps: 20,
+    limited: true, ms: 14149, candidates: [{ text: translation, input_cost: 3.1,
+      alignment: [{ start: 0, end: 2, text: '我', reading: 'wo', operation: 'exact', cost: 0 }] }] };
+  const page = await pageFor(run, request => ({
+    action: request.event === 'space' ? 'commit' : 'preview', candidates: [translation], search: trace,
+  }));
+  const keys = page.getByLabel('原始按键');
+  await keys.fill(rawKeys);
+  await page.waitForFunction(expected => document.querySelector('.preedit')?.textContent === expected, translation);
+  assert.equal(await page.getByRole('alert').count(), 0);
+  await keys.press('Space');
+  await page.waitForFunction(() => !document.querySelector('#keys').value);
+  assert.equal(await page.locator('#document').innerText(), translation);
+  assert.equal(await page.getByRole('alert').count(), 0);
+  const record = page.locator('details').first();
+  await record.locator('summary').click();
+  const response = JSON.parse(await record.locator('pre').last().innerText());
+  assert.deepEqual(response.search, trace);
+});
+
+test('legacy ranked search metadata still validates', async run => {
+  const page = await pageFor(run, () => ({ action: 'commit', candidates: ['你好'],
+    search: { pool: ['你好'], winner: '你好', generate_ms: 10, judge_ms: 5 } }));
+  await page.getByLabel('实时预览').uncheck();
+  const keys = page.getByLabel('原始按键');
+  await keys.fill('nihao');
+  await keys.press('Space');
+  await page.waitForFunction(() => !document.querySelector('#keys').value);
+  assert.equal(await page.locator('#document').innerText(), '你好');
+  assert.equal(await page.getByRole('alert').count(), 0);
+});
+
 test('an old commit cannot replace newer input and native composition does not submit', async run => {
   let release, started;
   const first = new Promise(resolve => { started = resolve; });

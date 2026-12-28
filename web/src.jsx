@@ -20,7 +20,11 @@ function splitKeys(raw) {
 }
 const endsSentence = suffix => /[。！？，、；：…!?;,\p{Pe}\p{Pf}]/u.test(suffix);
 const literal = text => ({ text, keys: '', selected: {} });
-const search = z.object({ pool: z.array(text), winner: text.optional(), generate_ms: z.number(), judge_ms: z.number().optional() }).optional();
+const search = z.union([
+  z.object({ pool: z.array(text), winner: text.optional(), generate_ms: z.number(), judge_ms: z.number().optional() }).passthrough(),
+  z.object({ method: z.literal('structured'), pool: z.array(text), model_calls: z.number(),
+    steps: z.number(), limited: z.boolean(), ms: z.number() }).passthrough(),
+]).optional();
 const decision = z.discriminatedUnion('action', [
   ...['preview', 'commit'].map(action => z.object({ id: text, action: z.literal(action), candidates: z.array(text).min(1).max(4), search })),
   z.object({ id: text, action: z.literal('ask'), focus: text, options: z.array(text).min(2).max(4), search }),

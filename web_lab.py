@@ -33,6 +33,11 @@ def validate(row):
         raise ValueError('已选片段无效。')
     if row['event'] == 'more' and not (row.get('focus') and row['focus'] in row['keys']):
         raise ValueError('修改片段不在原始按键中。')
+    if 'selected_spans' in row:
+        from structured_input import constraints_for
+        if not isinstance(row['selected_spans'], list) or not all(isinstance(item, dict) for item in row['selected_spans']):
+            raise ValueError('selected_spans 必须是输入区间列表。')
+        constraints_for(row)
     return row
 
 
