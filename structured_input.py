@@ -1,13 +1,15 @@
 """Weighted, monotone alignment of output text to noisy keystrokes."""
 
 import re
-from dataclasses import dataclass
+import json
+import os
+from dataclasses import dataclass, replace
 from functools import lru_cache
 
 from pypinyin.contrib.tone_convert import to_normal
 from pypinyin.pinyin_dict import pinyin_dict
 
-from pinyin import CJK, units_of
+from pinyin import CJK, to_keys, units_of
 from syllables import (ACCENT, DUPLICATE, EXTRA, LONGEST, MISSING, NEIGHBOR,
                        NEIGHBORS, SWAPPED, SYLLABLES, accent_partners)
 from verify import FLOOR, SHARE
@@ -68,6 +70,26 @@ class Alignment:
     literal_tail: str = ''
     progress: tuple = ()
     path: tuple = ()
+    reading_cost: float = 0.0
+
+
+class ReadingLexicon:
+    """Corpus words indexed by their phrase-aware pinyin, with a character fallback."""
+
+    def __init__(self, rows=()):
+        self.by_keys = {}
+        for row in rows:
+            word = row['word']
+            if len(word) >= 2 and CJK.fullmatch(word[0]) and row.get('keys'):
+                self.by_keys.setdefault(row['keys'], []).append((word, row.get('count', 1)))
+
+    @classmethod
+    @lru_cache(maxsize=4)
+    def load(cls, path):
+        if not path or not os.path.isfile(path):
+            return cls()
+        with open(path, encoding='utf-8') as handle:
+            return cls(json.loads(line) for line in handle)
 
 
 def constraints_for(fields):
@@ -96,10 +118,18 @@ def constraints_for(fields):
 
 
 class InputGraph:
-    def __init__(self, keys, context='', memory=(), locks=(), max_errors=4):
+    def __init__(self, keys, context='', memory=(), locks=(), max_errors=4, lexicon=None):
         self.keys = keys
         self.locks = locks
         self.max_errors = max_errors
+        self.lexicon = lexicon or ReadingLexicon.load(os.environ.get('IME_LEXICON', ''))
+        self.local_words = {}
+        for run in re.findall(CJK.pattern + '+', context + ' ' + ' '.join(memory)):
+            for start in range(len(run)):
+                for size in range(2, min(6, len(run) - start) + 1):
+                    word = run[start:start + size]
+                    self.local_words.setdefault(to_keys(word), []).append((word, 1))
+        self.word_cache = {}
         self.moves = []
         for start in range(len(keys)):
             options = {}
@@ -123,6 +153,43 @@ class InputGraph:
 
     def initial(self):
         return [Alignment(progress=(0,) * len(self.locks))]
+
+    def word_options(self, start, limit=2):
+        if start not in self.word_cache:
+            found = {}
+            for first, moves in self.moves[start].items():
+                for middle, first_cost, _ in moves:
+                    if middle == len(self.keys):
+                        continue
+                    for second, endings in self.moves[middle].items():
+                        key = first + second
+                        words = self.lexicon.by_keys.get(key, ()) or self.local_words.get(key, ())
+                        for end, second_cost, _ in endings:
+                            for word, count in words:
+                                value = (first_cost + second_cost, -count, word, end)
+                                if word not in found or value < found[word]:
+                                    found[word] = value
+            self.word_cache[start] = sorted(found.values())
+        return [word for _, _, word, _ in self.word_cache[start][:limit]]
+
+    def rescore_readings(self, states, text):
+        """Revisit earlier character readings when a new suffix completes a phrase."""
+        units = units_of(text)
+        rescored = []
+        for state in states:
+            index, penalty = 0, 0.0
+            path = []
+            for edge in state.path:
+                reading_cost = 0.0
+                if edge['text']:
+                    primary = units[index][1][0] if index < len(units) else edge['reading']
+                    if CJK.fullmatch(edge['text']) and edge['reading'] != primary:
+                        reading_cost = 1.5
+                    index += 1
+                penalty += reading_cost
+                path.append({**edge, 'reading_cost': reading_cost})
+            rescored.append(replace(state, reading_cost=penalty, path=tuple(path)))
+        return rescored
 
     def transition(self, state, end, text, reading, cost, operation, tail=''):
         errors = state.errors + (cost > 0)

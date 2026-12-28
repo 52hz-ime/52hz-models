@@ -51,3 +51,11 @@ class LabApiTests(unittest.TestCase):
         with error.exception as response:
             self.assertEqual(response.code, 502)
             self.assertIn('make status', response.read().decode())
+
+    def test_search_failure_is_reported_as_a_decoding_result(self):
+        with patch('web_lab.predict', return_value={'error': '搜索预算内没有找到完整的输入解释。'}):
+            with self.assertRaises(HTTPError) as error:
+                self.post({'id': 'ui-1', 'keys': 'ni', 'event': 'space'})
+        with error.exception as response:
+            self.assertEqual(response.code, 422)
+            self.assertEqual(response.read().decode(), '搜索预算内没有找到完整的输入解释。')

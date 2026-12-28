@@ -14,7 +14,9 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 from infer import predict  # noqa: E402
 from pinyin import CJK  # noqa: E402
 from structured_input import InputGraph  # noqa: E402
+from structured_search import LanguageModel, Settings  # noqa: E402
 from tests.benchmark_cases import label, read_rows, requests  # noqa: E402
+from urllib.request import Request, urlopen  # noqa: E402
 
 
 def coverage(cases, max_errors):
@@ -36,6 +38,38 @@ def write_rows(path, rows):
             print(json.dumps(row, ensure_ascii=False), file=handle)
 
 
+def diagnose(case, request, reply, endpoint):
+    """Score gold only after inference, with separate requests and accounting."""
+    trace = reply.get('search', {})
+    settings = Settings.environment()
+    graph = InputGraph(request['keys'], request.get('context', ''), max_errors=settings.errors)
+    states = graph.rescore_readings(graph.advance(graph.initial(), case['text']), case['text'])
+    complete = graph.complete(states, len(CJK.findall(case['text'])))
+    result = {'reachable': bool(complete), 'in_pool': case['text'] in trace.get('pool', [])}
+    if not complete:
+        return result
+    first_pruned = next(({'position': event['position'], 'prefix': prefix, 'kept': event.get('kept', [])}
+                         for event in trace.get('events', []) for prefix in event.get('pruned', [])
+                         if prefix and case['text'].startswith(prefix)), None)
+    expanded = [event['expanded'] for event in trace.get('events', [])
+                if event.get('expanded') is not None and case['text'].startswith(event['expanded'])]
+    result.update(first_pruned_prefix=first_pruned, longest_expanded_prefix=max(expanded, key=len, default=''))
+
+    def post(path, payload):
+        message = Request(endpoint.rstrip('/') + path, data=json.dumps(payload).encode(),
+                          headers={'Content-Type': 'application/json'})
+        with urlopen(message, timeout=120) as response:
+            return json.load(response)
+
+    model = LanguageModel(post, request, settings)
+    _, lm_score, eos = model.score_text((), case['text'])
+    alignment = min(complete, key=lambda state: state.cost + state.reading_cost)
+    result['reference_score'] = lm_score + eos - settings.input_weight * (alignment.cost + alignment.reading_cost)
+    result['winner_score'] = trace.get('candidates', [{}])[0].get('score') if trace.get('candidates') else None
+    result['diagnostic_calls'] = model.calls
+    return result
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('cases', type=Path)
@@ -44,6 +78,7 @@ def main():
     parser.add_argument('--limit', type=int)
     parser.add_argument('--coverage-only', action='store_true')
     parser.add_argument('--max-errors', type=int, default=4)
+    parser.add_argument('--diagnose', action='store_true', help='score references after blind inference')
     args = parser.parse_args()
     if args.limit is not None and args.limit < 1:
         parser.error('--limit must be positive')
@@ -76,6 +111,8 @@ def main():
                     counts[mode]['limited'] += reply.get('search', {}).get('limited', False)
                     timings[mode].append(elapsed)
                     record = {'mode': mode, 'expected': case['text'], 'ms': elapsed, 'response': reply}
+                    if args.diagnose and mode == 'structured':
+                        record['diagnostic'] = diagnose(case, request, reply, args.endpoint)
                     print(json.dumps(record, ensure_ascii=False), file=handle, flush=True)
                     print(f"{request['id']} {mode} {elapsed} ms {candidates[:1]}", flush=True)
         for mode, values in timings.items():

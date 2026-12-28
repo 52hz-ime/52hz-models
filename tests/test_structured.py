@@ -6,8 +6,8 @@ from pathlib import Path
 from unittest.mock import patch
 
 from infer import predict
-from structured_input import InputGraph, constraints_for, readings_for
-from structured_search import Settings, decoded_piece, search, structured
+from structured_input import InputGraph, ReadingLexicon, constraints_for, readings_for
+from structured_search import Hypothesis, Settings, decoded_piece, enqueue, search, structured
 
 
 USER_SEARCH_CASE = next(json.loads(line) for line in
@@ -28,7 +28,24 @@ class FakeModel:
             return {'prompt': 'background'}
         if path == '/tokenize':
             return {'tokens': [0]}
+        if path == '/v1/chat/completions':
+            return {'choices': [{'message': {'content': '你好'}}]}
         prefix = tuple(payload['prompt'][1:])
+        if payload['n_predict'] > 1:
+            text = json.loads(payload['grammar'].split(' ::= ', 1)[1])
+            tokens = []
+            remaining = text
+            while remaining:
+                choice = next(((number, piece, score) for number, piece, score in self.rows.get(prefix, [])
+                               if isinstance(piece, str) and remaining.startswith(piece)), None)
+                if choice is None:
+                    choice = (1000 + ord(remaining[0]), remaining[0], -10.0)
+                number, piece, score = choice
+                tokens.append({'id': number, 'bytes': list(piece.encode()), 'logprob': score})
+                remaining = remaining[len(piece):]
+                prefix += (number,)
+            tokens.append({'id': 99, 'bytes': [], 'logprob': -0.1})
+            return {'content': text, 'stop_type': 'eos', 'completion_probabilities': tokens}
         rows = self.rows.get(prefix, [(99, b'', -0.1)])[:payload['n_probs']]
         alternatives = [{'id': number, 'bytes': list(piece if isinstance(piece, bytes) else piece.encode()), 'logprob': score}
                         for number, piece, score in rows]
@@ -104,8 +121,81 @@ class InputGraphTests(unittest.TestCase):
         self.assertFalse(graph.accepts_partial(graph.initial(), bytes([240, 159])))
         self.assertTrue(graph.accepts_partial(graph.initial(), '明'.encode()[:1]))
 
+    def test_rare_character_reading_has_a_prior_penalty(self):
+        graph = InputGraph('lianhe')
+        rare = graph.rescore_readings(graph.advance(graph.initial(), '零和'), '零和')
+        common = graph.rescore_readings(graph.advance(graph.initial(), '联合'), '联合')
+        self.assertGreater(min(state.cost + state.reading_cost for state in rare),
+                           min(state.cost + state.reading_cost for state in common))
+
+    def test_phrase_suffix_updates_an_earlier_polyphonic_reading(self):
+        graph = InputGraph('yinle')
+        states = graph.rescore_readings(graph.advance(graph.initial(), '音'), '音')
+        states = graph.rescore_readings(graph.advance(states, '乐'), '音乐')
+        complete = graph.complete(states, 2)
+        self.assertTrue(complete)
+        self.assertGreater(min(state.reading_cost for state in complete), 0)
+        proper = InputGraph('yinyue')
+        states = proper.rescore_readings(proper.advance(proper.initial(), '音乐'), '音乐')
+        self.assertEqual(min(state.reading_cost for state in proper.complete(states, 2)), 0)
+
+    def test_word_candidates_allow_neighbor_errors_and_keep_character_fallback(self):
+        lexicon = ReadingLexicon([{'word': '搜索', 'keys': 'sousuo', 'count': 100}])
+        graph = InputGraph('souduo', lexicon=lexicon)
+        self.assertIn('搜索', graph.word_options(0))
+        self.assertTrue(graph.complete(graph.advance(graph.initial(), '搜索'), 2))
+        self.assertTrue(graph.advance(graph.initial(), '搜'))
+
 
 class StructuredSearchTests(unittest.TestCase):
+    def setUp(self):
+        environment = patch.dict(os.environ, IME_LEXICON='', IME_STRUCTURED_WORDS='0')
+        environment.start()
+        self.addCleanup(environment.stop)
+
+    def test_each_input_position_retains_its_own_beam(self):
+        graph = InputGraph('mingtian')
+        agenda, events = {}, []
+        for token, text in [(1, '明'), (2, '明天')]:
+            states = graph.advance(graph.initial(), text)
+            enqueue(agenda, Hypothesis((token,), text, b'', -0.1, states, 0), graph, Settings(beam=1), events)
+        self.assertTrue(any(item.text == '明' for item in agenda[4]))
+        self.assertTrue(any(item.text == '明天' for item in agenda[8]))
+
+    def test_complete_proposal_is_scored_and_survives_budget_exhaustion(self):
+        model = FakeModel({(): [(1, '你好', -0.1)]})
+        candidates, trace = search(model, {'keys': 'nihao'}, Settings(max_calls=1, words=0),
+                                   propose=lambda fields: {'candidates': ['你好']})
+        self.assertEqual(candidates[0]['text'], '你好')
+        self.assertEqual(candidates[0]['source'], 'hint')
+        self.assertTrue(trace['proposal']['accepted'])
+        self.assertTrue(trace['limited'])
+
+    def test_unreachable_proposal_is_rejected(self):
+        model = FakeModel({(): [(1, '你好', -0.1)]})
+        candidates, trace = search(model, {'keys': 'nihao'}, Settings(words=0),
+                                   propose=lambda fields: {'candidates': ['完全无关的长句']})
+        self.assertEqual(candidates[0]['text'], '你好')
+        self.assertFalse(trace['proposal']['accepted'])
+
+    def test_overgenerated_character_in_proposal_is_repaired_through_input_graph(self):
+        model = FakeModel({(): [(1, '你好', -0.1)]})
+        candidates, trace = search(model, {'keys': 'nihao'}, Settings(max_calls=1, words=0),
+                                   propose=lambda fields: {'candidates': ['你好多']})
+        self.assertEqual(candidates[0]['text'], '你好')
+        self.assertFalse(trace['proposal']['reachable'])
+        self.assertIn('你好', trace['proposal']['repairs'])
+        self.assertTrue(trace['proposal']['accepted'])
+
+    def test_reported_long_input_repairs_overgeneration_without_algorithm_context(self):
+        for context in ('', '项目进度还没对齐，得把大家叫到一起。'):
+            with self.subTest(context=context):
+                model = FakeModel({})
+                fields = {**USER_SEARCH_CASE['request'], 'context': context}
+                candidates, trace = search(model, fields, Settings(max_calls=4, words=0),
+                    propose=lambda fields: {'candidates': ['我来试试联合搜索多算法好不好用']})
+                self.assertIn(USER_SEARCH_CASE['expected']['text'], [item['text'] for item in candidates])
+                self.assertIn(USER_SEARCH_CASE['expected']['text'], trace['proposal']['repairs'])
     def test_user_confirmed_sentence_survives_search_with_controlled_model_probabilities(self):
         pieces = ['我来', '试试', '联合', '搜索', '算法', '好不好用']
         rows, prefix = {}, ()
@@ -124,8 +214,7 @@ class StructuredSearchTests(unittest.TestCase):
         self.assertEqual([item['text'] for item in candidates], ['明天开会', '明天开户'])
         self.assertEqual(candidates[0]['input_cost'], 1)
         background = model.calls[0][1]['messages']
-        self.assertNotIn('mingtiankaihu', json.dumps(background))
-        self.assertNotIn('text', json.loads(background[-1]['content']))
+        self.assertIn('mingtiankaihu', background[-1]['content'])
         self.assertFalse(trace['limited'])
 
     def test_search_widens_top_k_to_find_a_low_ranked_valid_token(self):

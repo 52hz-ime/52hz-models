@@ -207,6 +207,13 @@ def looked_after(post, fields, text):
     return (*tidied(fields, text), rounds)
 
 
+def hint_messages(fields):
+    examples = [message for example in HINT_EXAMPLES
+                for message in ({'role': 'user', 'content': hint_user(example)}, {'role': 'assistant', 'content': example['text']})]
+    return [{'role': 'system', 'content': HINT_SYSTEM}, *examples,
+            {'role': 'user', 'content': hint_user(fields)}]
+
+
 def hinted(post, fields, actions):
     """One completion with examples and a syllable hint, checked against the keys, repaired where it fails.
 
@@ -217,11 +224,8 @@ def hinted(post, fields, actions):
     Returns None when the reply drops a selected fragment, so the caller falls back to the JSON contract,
     which the `more` event always uses.
     """
-    examples = [message for example in HINT_EXAMPLES
-                for message in ({'role': 'user', 'content': hint_user(example)}, {'role': 'assistant', 'content': example['text']})]
     packet = post('/v1/chat/completions', {'model': '52hz-qwen', 'temperature': 0, 'max_tokens': 256,
-                                           'messages': [{'role': 'system', 'content': HINT_SYSTEM}, *examples,
-                                                        {'role': 'user', 'content': hint_user(fields)}]})
+                                           'messages': hint_messages(fields)})
     content = packet['choices'][0]['message']['content']
     text = content.strip() if isinstance(content, str) else ''
     report = align(fields['keys'], text) if text else None
@@ -298,7 +302,7 @@ def predict(endpoint, row):
             result = ranked(post, chat, fields, PROMPT, actions, instruction)
         elif mode == 'structured':
             from structured_search import structured
-            result = structured(post, fields, actions)
+            result = structured(post, fields, actions, propose=lambda current: hinted(post, current, ('preview',)))
         else:
             raise ValueError('IME_DECODER must be hint, ranked, direct or structured')
     return {**result, 'id': row['id']}

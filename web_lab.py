@@ -107,7 +107,8 @@ class LabHandler(BaseHTTPRequestHandler):
         try:
             result = predict(self.server.endpoint, row)
             if 'error' in result:
-                raise ValueError(result['error'])
+                self.text(422, result['error'])
+                return
         except (KeyError, IndexError, TypeError, ValueError, OSError, HTTPException) as error:
             self.text(502, f'推理失败，请检查 make status。{error}')
             return
