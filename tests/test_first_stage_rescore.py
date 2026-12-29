@@ -5,6 +5,17 @@ from experiments.first_stage_rescore import CanonicalScorer
 
 
 class CanonicalScorerTests(unittest.TestCase):
+    def test_explicit_messages_allow_evaluating_a_frozen_transcription_prompt(self):
+        def post(endpoint, path, payload):
+            if path == '/apply-template':
+                self.assertEqual(payload['messages'], [{'role': 'user', 'content': 'wo xiang'}])
+                return {'prompt': 'background'}
+            return {'tokens': [0]}
+
+        with patch('experiments.first_stage_rescore.post', side_effect=post):
+            scorer = CanonicalScorer('http://local', {}, [], messages=[{'role': 'user', 'content': 'wo xiang'}])
+        self.assertEqual(scorer.prompt, [0])
+
     def test_uses_tokenizer_path_and_reuses_shared_prefix_distributions(self):
         calls = []
         requests = []

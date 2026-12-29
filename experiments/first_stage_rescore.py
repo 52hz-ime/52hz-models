@@ -16,14 +16,15 @@ from experiments.first_stage_probe import DATASET, diagnose, output_literals, po
 
 
 class CanonicalScorer:
-    def __init__(self, endpoint, row, calls, initial_top_k=256, max_top_k=16384):
+    def __init__(self, endpoint, row, calls, initial_top_k=256, max_top_k=16384, messages=None):
         self.endpoint = endpoint
         self.calls = calls
         self.initial_top_k = initial_top_k
         self.max_top_k = max_top_k
         self.distributions = {}
-        messages = [{'role': 'system', 'content': SCORE_SYSTEM},
-                    {'role': 'user', 'content': json.dumps({key: row[key] for key in ('keys', 'context', 'memory')}, ensure_ascii=False)}]
+        if messages is None:
+            messages = [{'role': 'system', 'content': SCORE_SYSTEM},
+                        {'role': 'user', 'content': json.dumps({key: row[key] for key in ('keys', 'context', 'memory')}, ensure_ascii=False)}]
         formatted = post(endpoint, '/apply-template', {'messages': messages, 'chat_template_kwargs': {'enable_thinking': False}})
         self.prompt = post(endpoint, '/tokenize', {'content': formatted['prompt'], 'add_special': True, 'parse_special': True})['tokens']
 
