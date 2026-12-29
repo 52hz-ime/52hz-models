@@ -17,7 +17,7 @@ from experiments.first_stage_candidates import (PROPOSE, TYPED_SYSTEM, complete,
 from experiments.first_stage_probe import (DATASET, diagnose, output_literals, post, read_rows,
                                            request_for, successful, summary)
 from structured_input import ReadingLexicon
-from verify import align, summary as alignment_summary
+from verify import align, distance, summary as alignment_summary
 
 
 FEEDBACK = '''本轮可参考 previous_attempt 的原始提议、输入覆盖检查和全文转换结果。
@@ -45,6 +45,58 @@ def normalize_segments(keys, segments):
     checked = validate_segments(keys, [{**segment, 'value': segment['value'].replace(' ', '')}
                                        if segment.get('kind') == 'pinyin' else segment for segment in normalized])
     return [{**checked_segment, 'value': segment['value']} for checked_segment, segment in zip(checked, normalized)]
+
+
+def align_segments(keys, segments, max_source_edits=4):
+    """Recover contiguous source spans when the proposal copied its raw fields inaccurately."""
+    try:
+        return normalize_segments(keys, segments)
+    except ValueError:
+        pass
+    if not isinstance(segments, list) or not segments:
+        raise ValueError('missing segments')
+    compact = keys.replace(' ', '')
+    hints = []
+    for segment in segments:
+        if not isinstance(segment, dict) or set(segment) != {'raw', 'value', 'kind'}:
+            raise ValueError('invalid segment fields')
+        raw, value = segment['raw'], segment['value']
+        if not isinstance(raw, str) or not raw or not isinstance(value, str) or not value:
+            raise ValueError('invalid segment text')
+        if not raw.replace(' ', '') and not value.replace(' ', ''):
+            continue
+        raw = raw.replace(' ', '')
+        kind = segment['kind']
+        if kind == 'pinyin':
+            if re.fullmatch('[a-z]+', raw) is None or re.fullmatch('[a-z]+(?: +[a-z]+)*', value) is None:
+                raise ValueError('invalid pinyin characters')
+        elif kind not in ('literal', 'unknown') or raw != value:
+            raise ValueError('invalid literal or unknown segment')
+        hints.append({**segment, 'raw': raw})
+    states = {0: (0, [])}
+    for hint in hints:
+        following = {}
+        for start, (cost, path) in states.items():
+            remaining = max_source_edits - cost
+            ends = range(max(start + 1, start + len(hint['raw']) - remaining),
+                         min(len(compact), start + len(hint['raw']) + remaining) + 1)
+            for end in ends:
+                raw = compact[start:end]
+                if hint['kind'] == 'pinyin':
+                    if re.fullmatch('[a-z]+', raw) is None:
+                        continue
+                    added = distance(hint['raw'], raw)
+                else:
+                    if raw != hint['value']:
+                        continue
+                    added = 0
+                total = cost + added
+                if total <= max_source_edits and (end not in following or total < following[end][0]):
+                    following[end] = (total, path + [{**hint, 'raw': raw}])
+        states = following
+    if len(compact) not in states:
+        raise ValueError('cannot align the proposal within the source-copy budget')
+    return normalize_segments(keys, states[len(compact)][1])
 
 
 def check_text(row, reply):
@@ -80,7 +132,7 @@ def score_text(endpoint, row, text, calls):
     return value
 
 
-def run_case(endpoint, row, lexicon, input_weight=2.0):
+def run_case(endpoint, row, lexicon, input_weight=2.0, source_alignment=False, max_rounds=2):
     calls, attempts = [], []
     started = perf_counter()
     baseline_request = request_for(row, row['keys'])
@@ -89,22 +141,33 @@ def run_case(endpoint, row, lexicon, input_weight=2.0):
     raw_ms = round((perf_counter() - started) * 1000)
     raw_usage = calls[-1]['usage']
     feedback = None
-    for round_number in range(2):
+    seen = {}
+    for round_number in range(max_rounds):
         request = proposal_request(row, feedback)
         if round_number:
             request['messages'][0]['content'] = PROPOSE + FEEDBACK
         proposal = complete(endpoint, request, calls)
         try:
-            segments = normalize_segments(row['keys'], proposal.get('segments'))
+            segments = (align_segments if source_alignment else normalize_segments)(row['keys'], proposal.get('segments'))
             error = None
         except ValueError as failure:
             segments, error = [], str(failure)
-        reply = complete(endpoint, typed_request(row, segments), calls) if segments else None
+        signature = json.dumps([(segment['value'], segment['kind']) for segment in segments], ensure_ascii=False)
+        repeated = bool(segments) and signature in seen
+        reply = None
+        if repeated:
+            reply = seen[signature]
+        elif segments:
+            reply = complete(endpoint, typed_request(row, segments), calls)
+        if segments:
+            seen[signature] = reply
         report = check_text(row, reply) if reply else None
         attempt = {'round': round_number + 1, 'proposal': proposal, 'proposal_error': error,
                    'segments': segments, 'response': reply, 'lexical_support': lexical_support(segments, lexicon),
-                   'alignment': alignment_summary(report) if report else None}
+                   'alignment': alignment_summary(report) if report else None, 'repeated': repeated}
         attempts.append(attempt)
+        if repeated:
+            break
         if not error and report and report['consistent'] and not report['doubts'] and not report['skipped']:
             break
         feedback = {'proposal': proposal, 'coverage_error': error, 'converted': reply,
@@ -142,15 +205,20 @@ def main():
     parser.add_argument('--dataset', type=Path, default=DATASET)
     parser.add_argument('--lexicon', default='')
     parser.add_argument('--input-weight', type=float, default=2.0)
+    parser.add_argument('--source-alignment', action='store_true')
+    parser.add_argument('--max-rounds', type=int, default=2)
     args = parser.parse_args()
     if not math.isfinite(args.input_weight) or args.input_weight < 0:
         parser.error('--input-weight must be finite and nonnegative')
+    if args.max_rounds < 1:
+        parser.error('--max-rounds must be positive')
     inputs = read_rows(args.dataset / 'inputs.jsonl')
     annotations = {row['id']: row for row in read_rows(args.dataset / 'annotations.jsonl')}
     args.output.mkdir(parents=True, exist_ok=False)
     manifest = {'model': post(args.endpoint, '/props'), 'proposal_system': PROPOSE, 'feedback_system': FEEDBACK,
                 'second_stage_system': TYPED_SYSTEM, 'score_system': SCORE_SYSTEM, 'input_weight': args.input_weight,
-                'lexicon': args.lexicon, 'lexicon_role': 'diagnostic', 'max_proposal_rounds': 2,
+                'lexicon': args.lexicon, 'lexicon_role': 'diagnostic', 'max_proposal_rounds': args.max_rounds,
+                'source_alignment': args.source_alignment,
                 'script_sha256': hashlib.sha256(Path(__file__).read_bytes()).hexdigest(),
                 'dataset_sha256': {name: hashlib.sha256((args.dataset / name).read_bytes()).hexdigest()
                                    for name in ('inputs.jsonl', 'annotations.jsonl')}}
@@ -160,7 +228,7 @@ def main():
     with (args.output / 'responses.jsonl').open('w', encoding='utf-8') as handle:
         for row in inputs:
             annotation = annotations[row['id']]
-            result = run_case(args.endpoint, row, lexicon, args.input_weight)
+            result = run_case(args.endpoint, row, lexicon, args.input_weight, args.source_alignment, args.max_rounds)
             baseline = result.pop('baseline')
             for mode, value, keys in [('raw', baseline, row['keys']), ('feedback', result, result['keys'])]:
                 record = {**value, 'id': row['id'], 'base_id': annotation['base_id'], 'mode': mode, 'keys': keys,
