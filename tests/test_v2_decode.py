@@ -1,7 +1,7 @@
 import unittest
 
 from tests.test_structured import FakeModel
-from v2_decode import Config, decode
+from v2_decode import Config, ForwardModel, decode
 from v2_input import V2InputGraph
 
 
@@ -56,10 +56,38 @@ class V2InputTests(unittest.TestCase):
 
 
 class V2SearchTests(unittest.TestCase):
+    def test_targeted_scoring_preserves_unmasked_probability_and_requested_token_identity(self):
+        def post(path, payload):
+            if path == '/apply-template':
+                return {'prompt': 'background'}
+            if path == '/tokenize':
+                return {'tokens': [0]}
+            self.assertEqual(payload['n_predict'], 1)
+            self.assertFalse(payload['post_sampling_probs'])
+            self.assertEqual(payload['logit_bias'], [[1, 100]])
+            return {'completion_probabilities': [{'id': 1, 'bytes': list('音乐会'.encode()), 'logprob': -15.9}]}
+        model = ForwardModel(post, '', [], Config())
+        model.token_bytes = [b'', '音乐会'.encode()]
+        self.assertEqual(model.targeted_score((), 1)['logprob'], -15.9)
+        self.assertEqual(len(model.calls), 1)
+
+    def test_targeted_scoring_rejects_backend_substitution(self):
+        def post(path, payload):
+            if path == '/apply-template':
+                return {'prompt': 'background'}
+            if path == '/tokenize':
+                return {'tokens': [0]}
+            return {'completion_probabilities': [{'id': 2, 'bytes': [65], 'logprob': -1}]}
+        model = ForwardModel(post, '', [], Config())
+        model.token_bytes = [b'', b'B']
+        with self.assertRaises(ValueError):
+            model.targeted_score((), 1)
+
     def test_search_owns_decoding_and_never_uses_chat_generation(self):
         model = TokenModel({(): [(1, '明天', -0.1)], (1,): [(2, '开会', -0.1), (3, '开户', -6)]})
         result = decode(model, {'keys': 'mingtian kaihu', 'context': '项目进度'}, Config(max_calls=16))
         self.assertEqual(result['candidates'][0]['text'], '明天开会')
+        self.assertTrue(all(item['canonical'] for item in result['candidates']))
         self.assertTrue(result['segments'])
         self.assertEqual(result['trace']['model_generation_calls'], 0)
         self.assertTrue(all(path in ('/apply-template', '/tokenize', '/completion') for path, payload in model.calls))

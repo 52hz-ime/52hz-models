@@ -24,9 +24,10 @@ class Config:
     max_calls: int = 128
     max_steps: int = 256
     progress_schedule: bool = True
+    input_tokens: int = 6
 
     def __post_init__(self):
-        for name in ('beam', 'top_k', 'max_calls', 'max_steps'):
+        for name in ('beam', 'top_k', 'max_calls', 'max_steps', 'input_tokens'):
             if type(getattr(self, name)) is not int or getattr(self, name) < 1:
                 raise ValueError(f'{name} must be a positive integer')
         if type(self.errors) is not int or self.errors < 0:
@@ -47,10 +48,38 @@ class ForwardModel:
         self.calls = []
         self.cache = {}
         self.reserved = 0
+        self.selected_scores = {}
+        self.token_bytes = None
+        self.text_scores = {}
         messages = [{'role': 'system', 'content': LANGUAGE_SYSTEM},
                     {'role': 'user', 'content': json.dumps({'context': context, 'memory': memory}, ensure_ascii=False)}]
         formatted = post('/apply-template', {'messages': messages, 'chat_template_kwargs': {'enable_thinking': False}})
         self.prompt = post('/tokenize', {'content': formatted['prompt'], 'add_special': True, 'parse_special': True})['tokens']
+
+    def targeted_score(self, prefix, token_id):
+        if len(self.calls) >= self.config.max_calls - self.reserved:
+            raise BudgetExceeded()
+        if self.token_bytes is None:
+            raise ValueError('token vocabulary is required for targeted scoring')
+        data = self.token_bytes[token_id]
+        try:
+            text = data.decode('utf-8')
+        except UnicodeDecodeError as error:
+            raise ValueError('targeted scoring requires a complete UTF-8 token') from error
+        started = perf_counter()
+        packet = self.post('/completion', {
+            'prompt': self.prompt + list(prefix), 'n_predict': 1, 'n_probs': 1,
+            'temperature': -1, 'post_sampling_probs': False, 'cache_prompt': True,
+            'samplers': [], 'repeat_penalty': 1.0,
+            'grammar': 'root ::= ' + json.dumps(text, ensure_ascii=False), 'logit_bias': [[token_id, 100]]})
+        rows = packet.get('completion_probabilities', [])
+        if (len(rows) != 1 or rows[0].get('id') != token_id or bytes(rows[0].get('bytes', [])) != data
+                or not math.isfinite(rows[0].get('logprob', float('nan'))) or rows[0]['logprob'] > 0):
+            raise ValueError('backend did not expose the requested unmasked token probability')
+        self.calls.append({'prefix': list(prefix), 'target_token': token_id,
+                           'ms': round((perf_counter() - started) * 1000)})
+        self.selected_scores[prefix, token_id] = rows[0]
+        return rows[0]
 
     def distribution(self, prefix, count=None):
         count = count or self.config.top_k
@@ -71,10 +100,27 @@ class ForwardModel:
         self.cache[prefix] = count, rows[0]
         return rows[0]
 
+    def token_scores(self, prefix, token_ids):
+        row = self.distribution(prefix)
+        scores = {item['id']: item for item in row.get('top_logprobs', [])}
+        missing = set(token_ids) - scores.keys()
+        missing -= {token_id for tokens, token_id in self.selected_scores if tokens == prefix}
+        if missing:
+            for token_id in sorted(missing):
+                self.targeted_score(prefix, token_id)
+        return [scores.get(token_id) or self.selected_scores.get((prefix, token_id)) for token_id in token_ids]
+
     def score_text(self, text):
+        if text in self.text_scores:
+            return self.text_scores[text]
         tokens = self.post('/tokenize', {'content': text, 'add_special': False, 'parse_special': False})['tokens']
         prefix, total = (), 0.0
         for token_id in tokens:
+            if self.token_bytes is not None:
+                found = self.token_scores(prefix, [token_id])[0]
+                total += found['logprob']
+                prefix += (token_id,)
+                continue
             count, found = self.config.top_k, None
             while count <= 262144:
                 row = self.distribution(prefix, count)
@@ -86,7 +132,9 @@ class ForwardModel:
                 raise ValueError(f'canonical Token {token_id} probability unavailable')
             total += found['logprob']
             prefix += (token_id,)
-        return tokens, total, self.distribution(prefix)['logprob']
+        result = tokens, total, self.distribution(prefix)['logprob']
+        self.text_scores[text] = result
+        return result
 
 
 @dataclass
@@ -106,13 +154,16 @@ def enqueue(agenda, hypothesis, graph, config):
     for position, states in groups.items():
         branch = Hypothesis(hypothesis.tokens, hypothesis.text, hypothesis.pending, hypothesis.lm_score,
                             states, hypothesis.lm_score - config.input_weight * min(map(graph.penalty, states)))
-        bucket = agenda.setdefault(position, {})
+        copying = any(state.path and state.path[-1]['operation'] == 'literal'
+                      and state.path[-1]['text'].isascii() and state.path[-1]['text'].isalpha() for state in states)
+        bucket_key = position, 'copy' if copying else 'pinyin'
+        bucket = agenda.setdefault(bucket_key, {})
         existing = bucket.get(branch.tokens)
         if existing:
             branch.states = graph.merge(existing.states + states)
             branch.score = branch.lm_score - config.input_weight * min(map(graph.penalty, branch.states))
         bucket[branch.tokens] = branch
-        agenda[position] = dict(sorted(bucket.items(), key=lambda item: (-item[1].score, item[0]))[:config.beam])
+        agenda[bucket_key] = dict(sorted(bucket.items(), key=lambda item: (-item[1].score, item[0]))[:config.beam])
 
 
 def pop_best(agenda, graph, config):
@@ -134,7 +185,7 @@ def pop_best(agenda, graph, config):
     return best
 
 
-def decode(post, row, config=None, lexicon=None):
+def decode(post, row, config=None, lexicon=None, vocabulary=None):
     config = config or Config()
     if not isinstance(row.get('keys'), str) or not row['keys'].strip():
         raise ValueError('keys must contain non-space input')
@@ -142,6 +193,8 @@ def decode(post, row, config=None, lexicon=None):
     graph = V2InputGraph(row['keys'], row.get('context', ''), row.get('memory', []),
                          config.errors, lexicon, config.copy_weight, config.boundary_weight)
     model = ForwardModel(post, row.get('context', ''), row.get('memory', []), config)
+    if vocabulary is not None:
+        model.token_bytes = vocabulary.tokens
     agenda = {0: {(): Hypothesis((), '', b'', 0.0, graph.initial(), 0.0)}}
     completed, events = {}, []
     steps, limited, bound_pruned = 0, False, 0
@@ -153,7 +206,8 @@ def decode(post, row, config=None, lexicon=None):
             # Reading priors can improve after a phrase suffix. Other penalties are monotone.
             upper_bound = hypothesis.lm_score - config.input_weight * min(
                 graph.penalty(state) - state.reading_cost for state in hypothesis.states)
-            threshold = max((item['score'] for item in completed.values()), default=-math.inf)
+            threshold = max((item['score'] for item in completed.values() if not item.get('canonical')),
+                            default=-math.inf)
             if upper_bound < threshold:
                 bound_pruned += 1
                 continue
@@ -174,7 +228,46 @@ def decode(post, row, config=None, lexicon=None):
             if not active:
                 continue
             following = []
-            for token in row_scores.get('top_logprobs', []):
+            if vocabulary is not None and not hypothesis.pending:
+                for value in vocabulary.literal_spans(graph, active):
+                    states = graph.advance(active, value)
+                    if not states:
+                        continue
+                    text = hypothesis.text + value
+                    canonical, lm_score, eos = model.score_text(text)
+                    states = graph.rescore_readings(states, text)
+                    following.append(Hypothesis(tuple(canonical), text, b'', lm_score, states, 0.0))
+                    # Complete a short dictionary suffix in the same lookahead window, so a low
+                    # probability English prefix can receive its following Chinese evidence.
+                    suffixes = {word for state in states if state.position < len(graph.keys) and not state.literal_tail
+                                for word, token_id in vocabulary.by_keys.get(graph.keys[state.position:], ())[:2]}
+                    for suffix in sorted(suffixes):
+                        endings = graph.advance(states, suffix)
+                        full_text = text + suffix
+                        endings = graph.rescore_readings(endings, full_text)
+                        endings = graph.complete(endings, len(CJK.findall(full_text)))
+                        if not endings:
+                            continue
+                        full_tokens, full_score, full_eos = model.score_text(full_text)
+                        alignment = min(endings, key=graph.penalty)
+                        candidate = {
+                            'text': full_text, 'tokens': full_tokens, 'lm_score': full_score, 'eos_score': full_eos,
+                            'score': full_score + full_eos - config.input_weight * graph.penalty(alignment),
+                            'input_cost': alignment.cost, 'reading_cost': alignment.reading_cost,
+                            'penalty': graph.penalty(alignment), 'errors': alignment.errors,
+                            'segments': graph.segments(alignment), 'alignment': list(alignment.path), 'canonical': True}
+                        if full_text not in completed or candidate['score'] > completed[full_text]['score']:
+                            completed[full_text] = candidate
+            tokens = list(row_scores.get('top_logprobs', []))
+            if vocabulary is not None and not hypothesis.pending:
+                additions = vocabulary.candidates(graph, active, config.input_tokens)
+                wanted = [token_id for token_id, text in additions]
+                tokens.extend(token for token in model.token_scores(hypothesis.tokens, wanted) if token is not None)
+            seen = set()
+            for token in tokens:
+                if token['id'] in seen:
+                    continue
+                seen.add(token['id'])
                 if not token.get('bytes'):
                     continue
                 logprob = token.get('logprob', float('nan'))
@@ -199,18 +292,29 @@ def decode(post, row, config=None, lexicon=None):
         limited = True
     model.reserved = 0
     candidates = sorted(completed.values(), key=lambda item: (-item['score'], item['text']))[:config.beam]
+    scored_candidates = []
     for candidate in candidates:
         try:
             tokens, lm_score, eos_score = model.score_text(candidate['text'])
             candidate.update(tokens=tokens, lm_score=lm_score, eos_score=eos_score,
                              score=lm_score + eos_score - config.input_weight * candidate['penalty'], canonical=True)
+            scored_candidates.append(candidate)
         except BudgetExceeded:
-            candidate['canonical'] = False
             limited = True
             break
-    candidates.sort(key=lambda item: (-item['score'], item['text']))
+    # All returned candidates use the same canonical scoring entry point.
+    # Canonical lookahead candidates were already scored before budget exhaustion.
+    for candidate in candidates:
+        if candidate.get('canonical') and candidate not in scored_candidates:
+            scored_candidates.append(candidate)
+    candidates = sorted(scored_candidates, key=lambda item: (-item['score'], item['text']))
+    if vocabulary is not None:
+        for candidate in candidates:
+            candidate['segments'] = vocabulary.group_segments(candidate['segments'], candidate['tokens'])
     return {'segments': candidates[0]['segments'] if candidates else [], 'candidates': candidates,
             'trace': {'model_generation_calls': 0, 'forward_calls': len(model.calls), 'forward': model.calls,
-                      'steps': steps, 'limited': limited, 'events': events, 'token_paths': 'search',
+                      'steps': steps, 'limited': limited, 'events': events, 'token_paths': 'canonical_finalists',
                       'bound_pruned': bound_pruned, 'schedule': 'input_progress' if config.progress_schedule else 'raw_score',
+                      'vocabulary_index': vocabulary is not None,
+                      'vocabulary_sha256': vocabulary.fingerprint if vocabulary is not None else None,
                       'ms': round((perf_counter() - started) * 1000), 'config': config.__dict__}}

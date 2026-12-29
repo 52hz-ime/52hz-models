@@ -35,8 +35,12 @@ class V2InputGraph(InputGraph):
         return replace(following, path=tuple(edges))
 
     def penalty(self, state):
-        copy_cost = sum(len(edge['text']) * self.copy_weight for edge in state.path
-                        if edge['operation'] == 'literal' and re.fullmatch('[a-z]', edge['text']))
+        copy_cost, in_word = 0.0, False
+        for edge in state.path:
+            copying = edge['operation'] == 'literal' and re.fullmatch('[a-z]', edge['text']) is not None
+            if copying:
+                copy_cost += self.copy_weight * (0.1 if in_word else 1.5)
+            in_word = copying
         boundary_cost = sum(edge.get('boundary_cost', 0) for edge in state.path)
         return state.cost + state.reading_cost + copy_cost + boundary_cost
 
@@ -53,20 +57,25 @@ class V2InputGraph(InputGraph):
 
     def segments(self, state):
         result = []
+        leading = []
         for edge in state.path:
             start, end = edge['start'], edge['end']
             if not edge['text']:
                 if result:
                     result[-1]['end'] = self.positions[end - 1] + 1
                     result[-1]['operations'].append(dict(edge))
+                else:
+                    leading.append(dict(edge))
                 continue
             kind = 'pinyin' if CJK.fullmatch(edge['text']) and edge['operation'] != 'literal' else 'literal'
             item = {'start': self.positions[start], 'end': self.positions[end - 1] + 1,
                     'value': edge['reading'] if kind == 'pinyin' else edge['text'],
-                    'kind': kind, 'operations': [dict(edge)]}
+                    'kind': kind, 'operations': leading + [dict(edge)], 'text': edge['text']}
+            leading = []
             if (result and result[-1]['kind'] == kind == 'literal' and start not in self.boundaries
                     and result[-1]['end'] == item['start']):
                 result[-1]['value'] += item['value']
+                result[-1]['text'] += item['text']
                 result[-1]['end'] = item['end']
                 result[-1]['operations'].extend(item['operations'])
             else:

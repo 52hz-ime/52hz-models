@@ -18,6 +18,7 @@ from pinyin import CJK
 from structured_input import ReadingLexicon
 from v2_decode import Config, decode
 from v2_input import V2InputGraph
+from v2_vocab import Vocabulary, gguf_tokens
 
 
 def main():
@@ -30,23 +31,30 @@ def main():
     parser.add_argument('--beam', type=int, default=4)
     parser.add_argument('--top-k', type=int, default=1024)
     parser.add_argument('--max-calls', type=int, default=128)
+    parser.add_argument('--max-steps', type=int, default=256)
+    parser.add_argument('--input-tokens', type=int, default=6)
     parser.add_argument('--input-weight', type=float, default=2)
     parser.add_argument('--copy-weight', type=float, default=1)
     parser.add_argument('--raw-schedule', action='store_true')
+    parser.add_argument('--gguf', default='')
     parser.add_argument('--coverage-only', action='store_true')
     parser.add_argument('--evaluate', action='store_true')
     args = parser.parse_args()
     config = Config(beam=args.beam, top_k=args.top_k, max_calls=args.max_calls,
                     input_weight=args.input_weight, copy_weight=args.copy_weight,
-                    progress_schedule=not args.raw_schedule)
+                    progress_schedule=not args.raw_schedule, max_steps=args.max_steps, input_tokens=args.input_tokens)
     inputs = read_rows(args.dataset / 'inputs.jsonl')
     annotations = {row['id']: row for row in read_rows(args.dataset / 'annotations.jsonl')}
     lexicon = ReadingLexicon.load(args.lexicon)
+    vocabulary = Vocabulary(gguf_tokens(args.gguf), args.lexicon) if args.gguf else None
     args.output.mkdir(parents=True, exist_ok=False)
     manifest = {'config': config.__dict__, 'model': post(args.endpoint, '/props') if not args.coverage_only else None,
                 'lexicon': args.lexicon, 'target_use': 'post_decode_evaluation_only',
+                'vocabulary_gguf': args.gguf,
                 'source_sha256': {name: hashlib.sha256((ROOT / name).read_bytes()).hexdigest()
-                                  for name in ('v2_decode.py', 'v2_input.py', 'structured_input.py')},
+                                  for name in ('v2_decode.py', 'v2_input.py', 'v2_vocab.py', 'structured_input.py')},
+                'lexicon_sha256': hashlib.sha256(Path(args.lexicon).read_bytes()).hexdigest() if args.lexicon else None,
+                'excluded_base_ids': ['algorithm-012', 'algorithm-017', 'algorithm-018', 'algorithm-019'],
                 'dataset_sha256': {name: hashlib.sha256((args.dataset / name).read_bytes()).hexdigest()
                                    for name in ('inputs.jsonl', 'annotations.jsonl')}}
     (args.output / 'manifest.json').write_text(json.dumps(manifest, ensure_ascii=False, indent=2), encoding='utf-8')
@@ -61,7 +69,7 @@ def main():
                 if path not in ('/apply-template', '/tokenize', '/completion'):
                     raise ValueError('V2 decoder attempted a non-forward model call')
                 return post(args.endpoint, path, payload)
-            result = decode(forward, row, config, lexicon) if not args.coverage_only else {}
+            result = decode(forward, row, config, lexicon, vocabulary) if not args.coverage_only else {}
             # Evaluation targets first enter the algorithm after decoding has completed.
             target = annotation['expected']['text']
             graph = V2InputGraph(row['keys'], row['context'], row['memory'], config.errors, lexicon)
@@ -85,6 +93,13 @@ def main():
               'passed': sum(row['passed'] for row in records),
               'success': statistics.mean(statistics.mean(int(row['passed']) for row in group) for group in groups.values()) if groups else None,
               'failed_ids': [row['id'] for row in records if not row['passed']]}
+    if not args.coverage_only and records:
+        report.update(median_ms=statistics.median(row['trace']['ms'] for row in records),
+                      median_forward_calls=statistics.median(row['trace']['forward_calls'] for row in records),
+                      limited_ids=[row['id'] for row in records if row['trace']['limited']],
+                      target_reachable=sum(row.get('evaluation', {}).get('reachable', False) for row in records),
+                      conversion_passed=sum(row.get('conversion_passed', False) for row in records),
+                      model_generation_calls=sum(row['trace']['model_generation_calls'] for row in records))
     (args.output / 'summary.json').write_text(json.dumps(report, ensure_ascii=False, indent=2), encoding='utf-8')
     print(json.dumps(report, ensure_ascii=False, indent=2))
 
