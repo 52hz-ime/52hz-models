@@ -75,7 +75,8 @@ def main():
     with (args.output / 'responses.jsonl').open('w', encoding='utf-8') as handle:
         for row in inputs:
             annotation = annotations[row['id']]
-            if annotation['base_id'] in args.exclude or annotation['expected']['action'] != 'commit':
+            if (annotation['base_id'] in args.exclude or annotation['expected']['action'] != 'commit'
+                    or annotation.get('scope', {}).get('status') == 'out_of_scope'):
                 continue
             forms = references(annotation)
             if row['id'] in automatic:

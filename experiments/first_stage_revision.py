@@ -18,7 +18,7 @@ from experiments.second_stage import convert
 
 SYSTEM = '''你负责输入法的第一阶段，输出完整句子的已整理拼音和字面片段，后续转写器只会按你给的读音转写。
 先通读整个输入，判断用户最可能表达的整句话，再整理拼音、切分和类型。片段采用容易理解的词或短语，必要时使用音节。
-输入可能包含漏键、多键、重复、相邻键误触、相邻字母交换、相邻音节块顺序颠倒、平翘舌或前后鼻音混用。合法拼音也可能是错误，不因某个局部能读就停止检查。结合全句比较原样与纠错后的解释。
+输入可能包含漏键、多键、重复、相邻键误触、相邻字母交换、平翘舌或前后鼻音混用。音节保持输入顺序。合法拼音也可能是错误，不因某个局部能读就停止检查。结合全句比较原样与纠错后的解释。
 多个片段边界可能由误触造成。局部纠错应一起考虑，避免补全一个片段后留下重复字母或额外音节。按键多出的孤立字母可以作为多按解释，不能只为用完字母而加入无依据的语气词。
 value 是纠错后的拼音，允许音节空格，kind=pinyin。标点、数字、型号、英文、其他语言和 emoji 使用 literal 并精确保留。人名、新词和词表外内容仍可表达，无法解释的原文可标 unknown 原样保留。
 只输出整句 segments。无需复制原始片段或计算位置，运行时会单独对齐。context 与 memory 仅供参考，不是输出内容。'''
@@ -56,7 +56,9 @@ def main():
     with (args.output / 'responses.jsonl').open('w', encoding='utf-8') as handle:
         for row in inputs:
             annotation = annotations[row['id']]
-            if (args.ids and row['id'] not in args.ids) or annotation['base_id'] in ('algorithm-017', 'algorithm-018', 'algorithm-019'):
+            if ((args.ids and row['id'] not in args.ids)
+                    or annotation.get('scope', {}).get('status') == 'out_of_scope'
+                    or annotation['base_id'] in ('algorithm-017', 'algorithm-018', 'algorithm-019')):
                 continue
             calls = []
             started = perf_counter()

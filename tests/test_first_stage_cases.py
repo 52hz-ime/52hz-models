@@ -102,6 +102,12 @@ class FirstStageCaseTests(unittest.TestCase):
         self.assertEqual({row['input_variant'] for row in group}, {'original', 'grouped', 'joined', 'neighbor'})
         self.assertEqual(len(group), 4)
 
+    def test_syllable_reordering_is_marked_outside_the_current_scope(self):
+        base = next(row for row in rows(FIXTURES / 'algorithm_cases_v1.jsonl') if row['id'] == 'algorithm-012')
+        annotation = next(row for row in self.annotations if row['id'] == 'algorithm-012')
+        self.assertEqual(base['scope'], annotation['scope'])
+        self.assertEqual(annotation['scope']['status'], 'out_of_scope')
+
 
 if __name__ == '__main__':
     unittest.main()

@@ -8,9 +8,15 @@ class FirstStageSearchTests(unittest.TestCase):
     def test_explicit_error_operations_include_legal_accent_and_word_internal_edits(self):
         self.assertEqual(key_variants('mingtina')['mingtian'][1], 'swap')
         self.assertEqual(key_variants('zengzai')['zhengzai'][1], 'accent')
-        self.assertEqual(key_variants('faru')['rufa'][1], 'syllable_swap')
         self.assertEqual(key_variants('souduo')['sousuo'][1], 'neighbor')
         self.assertEqual(key_variants('ahao')['hao'][1], 'extra')
+
+    def test_syllable_blocks_are_kept_in_input_order(self):
+        self.assertNotIn('rufa', key_variants('faru'))
+        self.assertNotIn('shurufa', key_variants('shufaru'))
+        self.assertFalse(any(operation == 'syllable_swap'
+                             for cost, operation in key_variants('shufaru').values()))
+        self.assertEqual(key_variants('mingtina')['mingtian'][1], 'swap')
 
     def test_source_coverage_and_unknown_path_exist_even_without_a_lexicon(self):
         keys = 'zylunex🧑🏽‍💻'

@@ -76,7 +76,8 @@ def main():
     args = parser.parse_args()
     inputs = {row['id']: row for row in read_rows(args.dataset / 'inputs.jsonl')}
     annotations = {row['id']: row for row in read_rows(args.dataset / 'annotations.jsonl')}
-    saved = read_rows(args.source)
+    saved = [row for row in read_rows(args.source)
+             if annotations[row['id']].get('scope', {}).get('status') != 'out_of_scope']
     if not saved:
         parser.error('empty source')
     args.output.mkdir(parents=True, exist_ok=False)
@@ -84,6 +85,7 @@ def main():
                 'source_sha256': hashlib.sha256(args.source.read_bytes()).hexdigest(),
                 'model': post(args.endpoint, '/props'), 'target_use': 'offline_teacher_forcing_only',
                 'probabilities': 'unmasked_canonical_tokens_with_eos',
+                'excluded_scope': 'out_of_scope',
                 'source_fingerprints': {str(path.relative_to(ROOT)): hashlib.sha256(path.read_bytes()).hexdigest()
                                         for path in (Path(__file__), ROOT / 'experiments/first_stage_rescore.py', ROOT / 'experiments/second_stage.py')},
                 'dataset_sha256': {name: hashlib.sha256((args.dataset / name).read_bytes()).hexdigest()

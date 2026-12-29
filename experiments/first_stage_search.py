@@ -1,4 +1,4 @@
-"""Weighted pinyin paths with explicit key edits, accent and syllable swaps."""
+"""Weighted pinyin paths with local key edits and accent alternatives."""
 
 import argparse
 import hashlib
@@ -18,12 +18,12 @@ from experiments.first_stage_candidates import complete
 from experiments.first_stage_eval import evaluate
 from experiments.first_stage_probe import DATASET, post, read_rows
 from experiments.second_stage import InvalidRepresentation, convert, matches_parts, parts_of
-from pinyin import to_keys, units_of
+from pinyin import to_keys
 from syllables import ACCENT, DUPLICATE, EXTRA, MISSING, NEIGHBOR, NEIGHBORS, SWAPPED, SYLLABLES, accent_partners
 
 
 SELECT_SYSTEM = '''你比较输入法第一阶段的整句拼音解释。根据原始按键、背景和整个句子的自然含义，选择最可能的候选编号。
-候选保留了合法拼音原样解释，也包括少量按键错误、平翘舌/鼻音混用、相邻字母或音节块交换的恢复。
+候选保留了合法拼音原样解释，也包括少量漏键、多键、相邻键、平翘舌/鼻音混用和相邻字母交换的恢复。
 每个解释都要通读整句，优先忠实于用户表达，同时判断词语能否组成合理完整的话。局部恰好能拼读也可能是误触。词频和机械代价只是先验。
 姓名、专有名词、新词、外语与 emoji 均可出现，未知片段可以按原样解释。不要仅因词表没有而否定候选。
 返回 choice，填提供的编号。'''
@@ -32,15 +32,12 @@ SELECT_SYSTEM = '''你比较输入法第一阶段的整句拼音解释。根据�
 class Lexicon:
     def __init__(self, rows):
         counts = defaultdict(int)
-        readings = {}
         for row in rows:
             word = row['word']
             key = row.get('keys') or to_keys(word)
             if re.fullmatch('[a-z]+', key):
                 counts[key] += row['count']
-                readings.setdefault(key, tuple(unit[1][0] for unit in units_of(word)))
         self.counts = dict(counts)
-        self.readings = readings
         self.total = sum(counts.values()) + len(counts)
         self.longest = max(map(len, counts), default=6)
 
@@ -70,7 +67,6 @@ def key_variants(typed):
     for split in range(1, len(typed)):
         left, right = typed[:split], typed[split:]
         if left in SYLLABLES and right in SYLLABLES:
-            add(right + left, SWAPPED, 'syllable_swap')
             for partner in accent_partners(left):
                 add(partner + right, ACCENT, 'accent')
             for partner in accent_partners(right):
@@ -95,7 +91,7 @@ def edges_for(keys, start, lexicon):
 
 
 def search(keys, lexicon, beam=64, max_errors=4, input_weight=4.0):
-    """Local priors propose paths. Whole-sentence selection remains a separate operation."""
+    """Local priors propose monotone paths using character edits and accent alternatives."""
     compact = keys.replace(' ', '')
     agenda = {0: [{'segments': [], 'cost': 0.0, 'errors': 0, 'spelling': ''}]}
     for start in range(len(compact)):
@@ -180,7 +176,9 @@ def main():
     (args.output / 'manifest.json').write_text(json.dumps(manifest, ensure_ascii=False, indent=2), encoding='utf-8')
     with (args.output / 'responses.jsonl').open('w', encoding='utf-8') as handle:
         for row in inputs:
-            if (args.ids and row['id'] not in args.ids) or row['id'] in ('algorithm-017', 'algorithm-018', 'algorithm-019'):
+            if ((args.ids and row['id'] not in args.ids)
+                    or annotations[row['id']].get('scope', {}).get('status') == 'out_of_scope'
+                    or row['id'] in ('algorithm-017', 'algorithm-018', 'algorithm-019')):
                 continue
             started = perf_counter()
             candidates = search(row['keys'], lexicon, args.beam)
@@ -188,7 +186,6 @@ def main():
             offered = candidates[:args.pool - 1] + [candidates[-1]]
             # Scoring annotations are first read after search has fixed its complete pool.
             annotation = annotations[row['id']]
-            target_keys = annotation.get('reference_readings', [{}])[0].get('reference_keys')
             ranks = []
             for index, candidate in enumerate(candidates):
                 try:
