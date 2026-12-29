@@ -5,6 +5,7 @@ from dataclasses import replace
 
 from pinyin import CJK
 from structured_input import InputGraph
+from syllables import ACCENT, SYLLABLES, accent_partners
 
 
 class V2InputGraph(InputGraph):
@@ -40,6 +41,12 @@ class V2InputGraph(InputGraph):
                 self.words[start] = [compact[start:stop] for stop in range(start + 1, end + 1)]
 
     def transition(self, state, end, text, reading, cost, operation, tail=''):
+        # The base graph checks from the reading side. Also check the typed
+        # side used for vocabulary retrieval, e.g. zeng -> zheng and ng -> n.
+        if operation in ('missing', 'extra'):
+            typed = self.keys[state.position:end]
+            if typed in SYLLABLES and reading in accent_partners(typed):
+                operation, cost = 'accent', ACCENT
         following = super().transition(state, end, text, reading, cost, operation, tail)
         if following is None:
             return None

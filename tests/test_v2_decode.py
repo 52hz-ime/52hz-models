@@ -1,5 +1,7 @@
 import unittest
 
+from experiments.first_stage_search import key_variants
+from syllables import ACCENT, SYLLABLES, accent_partners
 from tests.test_structured import FakeModel
 from v2_decode import Config, ForwardModel, decode
 from v2_input import V2InputGraph
@@ -54,6 +56,25 @@ class V2InputTests(unittest.TestCase):
         for keys, text in [('mingtina', '明天'), ('zengzai', '正在'), ('souduo', '搜索')]:
             graph = V2InputGraph(keys)
             self.assertTrue(graph.complete(graph.advance(graph.initial(), text), len(text)), (keys, text))
+
+    def test_flat_initial_uses_the_same_accent_cost_as_vocabulary_retrieval(self):
+        for keys, text, reading in [('zeng', '正', 'zheng'), ('can', '产', 'chan'), ('si', '是', 'shi'),
+                                    ('tin', '天', 'tian')]:
+            graph = V2InputGraph(keys)
+            paths = graph.complete(graph.advance(graph.initial(), text), 1)
+            best = min(paths, key=graph.penalty)
+            self.assertEqual(best.errors, 1)
+            self.assertEqual((best.cost, best.path[0]['operation']), key_variants(keys)[reading])
+
+    def test_every_forward_accent_pair_agrees_with_retrieval(self):
+        for typed in sorted(SYLLABLES):
+            for reading in accent_partners(typed):
+                with self.subTest(typed=typed, reading=reading):
+                    graph = V2InputGraph(typed)
+                    end, cost, operation = next(move for move in graph.moves[0][reading] if move[0] == len(typed))
+                    path = graph.transition(graph.initial()[0], end, '字', reading, cost, operation)
+                    self.assertEqual(key_variants(typed)[reading], (ACCENT, 'accent'))
+                    self.assertEqual((path.cost, path.path[-1]['operation']), (ACCENT, 'accent'))
 
     def test_user_separated_foreign_group_remains_a_weighted_literal_alternative(self):
         graph = V2InputGraph('mingtianjian mañana')
