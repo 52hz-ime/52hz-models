@@ -44,6 +44,16 @@ class FirstStageSearchTests(unittest.TestCase):
         self.assertNotIn('expected', content)
         self.assertEqual(content['keys'], 'nihao')
 
+    def test_available_terms_and_literal_hints_are_candidates_without_rewriting(self):
+        lexicon = Lexicon([{'word': '试试', 'keys': 'shishi', 'count': 10000},
+                           {'word': '算法', 'keys': 'suanfa', 'count': 10000}])
+        candidates = search('shishiviterbisuanfa', lexicon, literal_hints=['viterbi'], beam=16)
+        self.assertTrue(any(any(segment['value'] == 'viterbi' and segment['kind'] == 'literal'
+                                for segment in candidate['segments']) for candidate in candidates))
+        candidates = search('shishiZylunex', lexicon, context='试用 Zylunex', beam=16)
+        self.assertTrue(any(any(segment['value'] == 'Zylunex' and segment['kind'] == 'literal'
+                                for segment in candidate['segments']) for candidate in candidates))
+
 
 if __name__ == '__main__':
     unittest.main()

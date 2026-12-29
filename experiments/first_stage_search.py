@@ -90,15 +90,24 @@ def edges_for(keys, start, lexicon):
     return edges
 
 
-def search(keys, lexicon, beam=64, max_errors=4, input_weight=4.0):
+def search(keys, lexicon, beam=64, max_errors=4, input_weight=4.0, literal_hints=(), context='', memory=()):
     """Local priors propose monotone paths using character edits and accent alternatives."""
     compact = keys.replace(' ', '')
+    literal_words = set(re.findall(r'[A-Za-z][A-Za-z0-9_.-]*', context + ' ' + ' '.join(memory)))
+    literal_words.update(value for value in literal_hints if isinstance(value, str) and value)
+    literal_edges = defaultdict(list)
+    for value in sorted(literal_words):
+        for match in re.finditer('(?=' + re.escape(value) + ')', compact):
+            start = match.start()
+            literal_edges[start].append({'start': start, 'end': start + len(value), 'raw': value,
+                                          'value': value, 'kind': 'literal', 'edit_cost': 0.0,
+                                          'operation': 'literal_hint', 'prior_cost': 1.0})
     agenda = {0: [{'segments': [], 'cost': 0.0, 'errors': 0, 'spelling': ''}]}
     for start in range(len(compact)):
         prefixes = agenda.pop(start, [])
         if not prefixes:
             continue
-        edges = edges_for(compact, start, lexicon)
+        edges = edges_for(compact, start, lexicon) + literal_edges.get(start, [])
         if not ('a' <= compact[start] <= 'z'):
             match = re.match('[^a-z]+', compact[start:])
             end = start + len(match.group())
@@ -123,7 +132,9 @@ def search(keys, lexicon, beam=64, max_errors=4, input_weight=4.0):
                 bucket.append(branch)
             best = {}
             for branch in bucket:
-                signature = (branch['spelling'], branch['errors'], tuple(segment['kind'] for segment in branch['segments'] if segment['kind'] != 'pinyin'))
+                signature = (branch['spelling'], branch['errors'],
+                             tuple((segment['start'], segment['end'], segment['kind'])
+                                   for segment in branch['segments'] if segment['kind'] != 'pinyin'))
                 if signature not in best or branch['cost'] < best[signature]['cost']:
                     best[signature] = branch
             agenda[edge['end']] = sorted(best.values(), key=lambda branch: (branch['cost'], branch['spelling']))[:beam]
