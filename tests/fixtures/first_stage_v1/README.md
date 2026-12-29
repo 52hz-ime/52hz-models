@@ -83,7 +83,7 @@
 
 诊断项包括字面内容保留、已知纠错及其他信息变化、连接后的序列到合理参考读音集合的最小归一化 Levenshtein 距离，以及两个阶段和端到端的耗时。参考切分用于观察不同合理边界对下游的影响，模型 Token 数作为成本记录。
 
-当前 V1 先评价一条中间序列。候选集合或候选图的消费方式仍待设计，评分器与真实模型对照也待实现。公式、权重和运行记录要求见 [Structure V2 评分方案](../../../../52hz-docs/docs/structured-decoding-v2.md#第一阶段评分方案-v1)。
+已开展原始分组、人工切分、LLM 类型化提议及反馈候选的实验级评分。候选图的消费方式、自动询问和完整成本统计仍需完善。公式、权重和运行记录要求见 [Structure V2 评分方案](../../../../52hz-docs/docs/structured-decoding-v2.md#第一阶段评分方案-v1)。
 
 ## 检查与后续实验
 
@@ -96,5 +96,7 @@ uv run python -B -m unittest discover -s tests -p test_first_stage_cases.py -v
 检查覆盖输入字段、基础用例关联、参考拼音、切分重组、字面区间和已知错误重放。
 
 下一步可以固定第二阶段的模型、提示词和生成配置，比较原始分组、人工词级切分、另一种合理切分及音节粒度对照。人工切分使用了目标文本信息，实验结果反映给定这些参考输入时第二阶段的能力。实际第一阶段的端到端质量需要另行测量。
+
+现有对照入口位于模型仓库的 experiments/first_stage_probe.py、experiments/first_stage_candidates.py、experiments/first_stage_feedback.py 和 experiments/first_stage_rescore.py。各脚本支持 --help，运行参数与结果解释记录在 [iter-06](../../../../52hz-docs/docs/iter-06-first-stage-design.md)。
 
 设计背景见 [Structure V2](../../../../52hz-docs/docs/structured-decoding-v2.md)。
