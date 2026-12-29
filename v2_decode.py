@@ -23,6 +23,7 @@ class Config:
     top_k: int = 1024
     max_calls: int = 128
     max_steps: int = 256
+    progress_schedule: bool = True
 
     def __post_init__(self):
         for name in ('beam', 'top_k', 'max_calls', 'max_steps'):
@@ -45,6 +46,7 @@ class ForwardModel:
         self.config = config
         self.calls = []
         self.cache = {}
+        self.reserved = 0
         messages = [{'role': 'system', 'content': LANGUAGE_SYSTEM},
                     {'role': 'user', 'content': json.dumps({'context': context, 'memory': memory}, ensure_ascii=False)}]
         formatted = post('/apply-template', {'messages': messages, 'chat_template_kwargs': {'enable_thinking': False}})
@@ -54,7 +56,7 @@ class ForwardModel:
         count = count or self.config.top_k
         if prefix in self.cache and self.cache[prefix][0] >= count:
             return self.cache[prefix][1]
-        if len(self.calls) >= self.config.max_calls:
+        if len(self.calls) >= self.config.max_calls - self.reserved:
             raise BudgetExceeded()
         started = perf_counter()
         packet = self.post('/completion', {
@@ -68,6 +70,23 @@ class ForwardModel:
         self.calls.append({'prefix': list(prefix), 'top_k': count, 'ms': round((perf_counter() - started) * 1000)})
         self.cache[prefix] = count, rows[0]
         return rows[0]
+
+    def score_text(self, text):
+        tokens = self.post('/tokenize', {'content': text, 'add_special': False, 'parse_special': False})['tokens']
+        prefix, total = (), 0.0
+        for token_id in tokens:
+            count, found = self.config.top_k, None
+            while count <= 262144:
+                row = self.distribution(prefix, count)
+                found = next((item for item in row.get('top_logprobs', []) if item['id'] == token_id), None)
+                if found is not None or len(row.get('top_logprobs', [])) < count:
+                    break
+                count = min(262144, count * 4) if count < 262144 else 262145
+            if found is None:
+                raise ValueError(f'canonical Token {token_id} probability unavailable')
+            total += found['logprob']
+            prefix += (token_id,)
+        return tokens, total, self.distribution(prefix)['logprob']
 
 
 @dataclass
@@ -97,8 +116,12 @@ def enqueue(agenda, hypothesis, graph, config):
 
 
 def pop_best(agenda, graph, config):
+    def priority(item):
+        position = max(state.position for state in item.states)
+        value = item.score / max(1, position) if config.progress_schedule else item.score
+        return value, position
     best = max((item for bucket in agenda.values() for item in bucket.values()),
-               key=lambda item: (item.score, max(state.position for state in item.states)))
+               key=priority)
     states = []
     for position, bucket in list(agenda.items()):
         found = bucket.pop(best.tokens, None)
@@ -121,11 +144,19 @@ def decode(post, row, config=None, lexicon=None):
     model = ForwardModel(post, row.get('context', ''), row.get('memory', []), config)
     agenda = {0: {(): Hypothesis((), '', b'', 0.0, graph.initial(), 0.0)}}
     completed, events = {}, []
-    steps, limited = 0, False
+    steps, limited, bound_pruned = 0, False, 0
+    model.reserved = min(32, config.max_calls // 4)
     try:
         while agenda and steps < config.max_steps:
             hypothesis = pop_best(agenda, graph, config)
             steps += 1
+            # Reading priors can improve after a phrase suffix. Other penalties are monotone.
+            upper_bound = hypothesis.lm_score - config.input_weight * min(
+                graph.penalty(state) - state.reading_cost for state in hypothesis.states)
+            threshold = max((item['score'] for item in completed.values()), default=-math.inf)
+            if upper_bound < threshold:
+                bound_pruned += 1
+                continue
             row_scores = model.distribution(hypothesis.tokens)
             if hypothesis.text and not hypothesis.pending:
                 endings = graph.complete(hypothesis.states, len(CJK.findall(hypothesis.text)))
@@ -166,8 +197,20 @@ def decode(post, row, config=None, lexicon=None):
         limited = bool(agenda)
     except BudgetExceeded:
         limited = True
+    model.reserved = 0
     candidates = sorted(completed.values(), key=lambda item: (-item['score'], item['text']))[:config.beam]
+    for candidate in candidates:
+        try:
+            tokens, lm_score, eos_score = model.score_text(candidate['text'])
+            candidate.update(tokens=tokens, lm_score=lm_score, eos_score=eos_score,
+                             score=lm_score + eos_score - config.input_weight * candidate['penalty'], canonical=True)
+        except BudgetExceeded:
+            candidate['canonical'] = False
+            limited = True
+            break
+    candidates.sort(key=lambda item: (-item['score'], item['text']))
     return {'segments': candidates[0]['segments'] if candidates else [], 'candidates': candidates,
             'trace': {'model_generation_calls': 0, 'forward_calls': len(model.calls), 'forward': model.calls,
                       'steps': steps, 'limited': limited, 'events': events, 'token_paths': 'search',
+                      'bound_pruned': bound_pruned, 'schedule': 'input_progress' if config.progress_schedule else 'raw_score',
                       'ms': round((perf_counter() - started) * 1000), 'config': config.__dict__}}

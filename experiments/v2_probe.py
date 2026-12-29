@@ -32,11 +32,13 @@ def main():
     parser.add_argument('--max-calls', type=int, default=128)
     parser.add_argument('--input-weight', type=float, default=2)
     parser.add_argument('--copy-weight', type=float, default=1)
+    parser.add_argument('--raw-schedule', action='store_true')
     parser.add_argument('--coverage-only', action='store_true')
     parser.add_argument('--evaluate', action='store_true')
     args = parser.parse_args()
     config = Config(beam=args.beam, top_k=args.top_k, max_calls=args.max_calls,
-                    input_weight=args.input_weight, copy_weight=args.copy_weight)
+                    input_weight=args.input_weight, copy_weight=args.copy_weight,
+                    progress_schedule=not args.raw_schedule)
     inputs = read_rows(args.dataset / 'inputs.jsonl')
     annotations = {row['id']: row for row in read_rows(args.dataset / 'annotations.jsonl')}
     lexicon = ReadingLexicon.load(args.lexicon)

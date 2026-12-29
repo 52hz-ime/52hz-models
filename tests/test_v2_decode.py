@@ -5,6 +5,23 @@ from v2_decode import Config, decode
 from v2_input import V2InputGraph
 
 
+class TokenModel(FakeModel):
+    def __call__(self, path, payload):
+        if path == '/tokenize' and payload.get('add_special') is False:
+            remaining, prefix = payload['content'], ()
+            while remaining:
+                found = next(((token_id, piece) for token_id, piece, score in self.rows.get(prefix, [])
+                              if isinstance(piece, str) and remaining.startswith(piece)), None)
+                if found is None:
+                    raise ValueError('test tokenizer has no path')
+                token_id, piece = found
+                prefix += (token_id,)
+                remaining = remaining[len(piece):]
+            self.calls.append((path, payload))
+            return {'tokens': list(prefix)}
+        return super().__call__(path, payload)
+
+
 class V2InputTests(unittest.TestCase):
     def test_grouping_preserves_source_coordinates_and_boundary_evidence(self):
         graph = V2InputGraph('ming tian')
@@ -40,7 +57,7 @@ class V2InputTests(unittest.TestCase):
 
 class V2SearchTests(unittest.TestCase):
     def test_search_owns_decoding_and_never_uses_chat_generation(self):
-        model = FakeModel({(): [(1, '明天', -0.1)], (1,): [(2, '开会', -0.1), (3, '开户', -6)]})
+        model = TokenModel({(): [(1, '明天', -0.1)], (1,): [(2, '开会', -0.1), (3, '开户', -6)]})
         result = decode(model, {'keys': 'mingtian kaihu', 'context': '项目进度'}, Config(max_calls=16))
         self.assertEqual(result['candidates'][0]['text'], '明天开会')
         self.assertTrue(result['segments'])
@@ -49,7 +66,7 @@ class V2SearchTests(unittest.TestCase):
         self.assertTrue(all(payload['n_predict'] == 1 for path, payload in model.calls if path == '/completion'))
 
     def test_completion_preserves_open_word_tokens(self):
-        model = FakeModel({(): [(1, '试试', -0.1)], (1,): [(2, 'v', -0.1)],
+        model = TokenModel({(): [(1, '试试', -0.1)], (1,): [(2, 'v', -0.1)],
                            (1, 2): [(3, 'iter', -0.1)], (1, 2, 3): [(4, 'bi', -0.1)]})
         result = decode(model, {'keys': 'shishiviterbi'}, Config(beam=2, max_calls=16))
         self.assertEqual(result['candidates'][0]['text'], '试试viterbi')
