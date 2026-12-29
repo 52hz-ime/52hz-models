@@ -96,6 +96,7 @@ class Vocabulary:
         self.fingerprint = digest.hexdigest()
         self.by_keys = defaultdict(list)
         self.words = defaultdict(set)
+        self.symbols = {}
         self.counts = {}
         if lexicon_path and Path(lexicon_path).is_file():
             with Path(lexicon_path).open(encoding='utf-8') as handle:
@@ -111,6 +112,8 @@ class Vocabulary:
                 self.by_keys[to_keys(text)].append((text, token_id))
             elif text and text.isascii() and text.isalpha():
                 self.words[text[:1]].add((text, token_id))
+            elif len(text) == 1 and text.isprintable() and not text.isalpha():
+                self.symbols[text] = token_id
         for key, values in self.by_keys.items():
             values.sort(key=lambda item: (-self.counts.get(item[0], 0), len(item[0]), item[0]))
         self.input_cache = {}
@@ -163,7 +166,12 @@ class Vocabulary:
         shortest = sorted(ordered_literals, key=lambda item: (item[1][0], len(item[1][2]), item[1]))[:1]
         for token_id, rank in ordered_literals[:2] + shortest:
             selected[token_id] = rank
-        return [(token_id, rank[2]) for token_id, rank in selected.items()]
+        result = [(token_id, rank[2]) for token_id, rank in selected.items()]
+        # A required digit or punctuation mark can fall outside the model Top-k.
+        # Ask for its original probability at each reachable input position.
+        symbols = {graph.keys[state.position] for state in states if state.position < len(graph.keys)}
+        result.extend((self.symbols[char], char) for char in sorted(symbols) if char in self.symbols)
+        return result
 
     def literal_spans(self, graph, states, limit=2):
         found = {}

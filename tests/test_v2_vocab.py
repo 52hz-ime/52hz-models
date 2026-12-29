@@ -53,6 +53,13 @@ class V2VocabularyTests(unittest.TestCase):
         self.assertIn((0, 'v'), options)
         self.assertIn((2, 'vit'), options)
 
+    def test_input_expansion_requests_only_symbols_present_at_current_positions(self):
+        vocab = Vocabulary([b'3', b'.', '，'.encode(), b'7', '请把'.encode()])
+        graph = V2InputGraph('qingba3.14，')
+        for prefix, expected in [('请把', (0, '3')), ('请把3', (1, '.')), ('请把3.14', (2, '，'))]:
+            states = graph.advance(graph.initial(), prefix)
+            self.assertEqual(vocab.candidates(graph, states, 1), [expected])
+
     def test_grouping_projects_model_tokens_without_losing_source_operations(self):
         vocab = Vocabulary(['我们'.encode(), '明天'.encode()])
         graph = V2InputGraph('women mingtina')

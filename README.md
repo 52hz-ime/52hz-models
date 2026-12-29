@@ -44,6 +44,36 @@ make stop
 
 浏览器回归：先 `make web-build`，首次测试时在 `web` 目录运行 `npx playwright install chromium`，再从仓库根目录运行 `make web-test`。用例会启动临时 Web 端口、模拟模型响应，不需要 GPU。
 
+## Structure V2 阶段一实验
+
+从仓库根目录运行。纯覆盖模式在本地检查目标全文能否通过输入图。
+
+~~~bash
+uv run python experiments/v2_probe.py runs/iter-07/coverage --coverage-only
+~~~
+
+完整回归使用单槽位 llama.cpp 服务和同一份 GGUF。当前词表读取器支持 GPT-2 字节编码。下面使用的语料词表是含 word 和 count 的 JSONL。每次运行选择新的输出目录。
+
+~~~bash
+make serve MODEL=27b WORKERS=1 PORT=8092   # 已经启动时跳过
+GGUF=~/.cache/52hz/models/Qwen3.8-27B-UD-Q4_K_M.gguf
+LEXICON=/data/52hz-eval/build/benchmark/lexicon.jsonl
+uv run python experiments/v2_probe.py runs/iter-07/main \
+  --gguf "$GGUF" --lexicon "$LEXICON" --beam 3 --top-k 2048 \
+  --max-calls 256 --max-steps 768 --evaluate
+uv run python experiments/v2_probe.py runs/iter-07/open \
+  --dataset tests/fixtures/v2_open --gguf "$GGUF" --lexicon "$LEXICON" \
+  --beam 4 --top-k 2048 --max-calls 256 --max-steps 768 --evaluate
+~~~
+
+默认主集包含 17 条基础用例、20 条输入。012 超出纠错范围，017–019 单列。可追加 `--ids algorithm-009 algorithm-011 algorithm-013 algorithm-015 algorithm-021` 复测指定输入。补充开发集含未知术语、外语、组合 emoji 和一条普通拼音句。
+
+- 去掉 `--evaluate` 即可只运行解码和图覆盖检查。V2 从 GGUF 读取模型词表，用 `/apply-template` 和 `/tokenize` 构造前缀，向 `/completion` 请求单步原始概率。分组、输入对齐、纠错、候选扩展和排序由算法完成。定向取分依赖 llama.cpp 返回采样前概率的行为，当前测试版本为 b12648-44d50873b。
+- `--evaluate` 额外使用目标做离线可达性和条件似然评价，并将同一份整句片段交给冻结转写器。后者调用聊天接口，单独计入 conversion_model_calls。
+- manifest.json 保存参数和指纹。responses.jsonl 包含片段、候选和逐步轨迹。summary.json 的 covered 表示图覆盖，passed 是内部文字首选正确数，target_reachable 是中间表示能还原目标的条数，stage_one.independent_score 按基础用例平均，conversion_passed 是冻结转写正确数。limited_ids 标记触及前向或步数限制的输入。
+
+当前为独立研究入口，HTTP 单步前向的整句延迟约为十几秒。设计和逐轮结果见 [iter-07](../52hz-docs/docs/iter-07-model-internal-decoding.md)。
+
 ## 结构化解码原型
 
 使用已有 llama.cpp 服务运行整段带权搜索。实验入口为

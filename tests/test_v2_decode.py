@@ -3,6 +3,7 @@ import unittest
 from tests.test_structured import FakeModel
 from v2_decode import Config, ForwardModel, decode
 from v2_input import V2InputGraph
+from v2_vocab import Vocabulary
 
 
 class TokenModel(FakeModel):
@@ -136,6 +137,22 @@ class V2SearchTests(unittest.TestCase):
         result = decode(FakeModel({(): [(1, '明天', -0.1)]}), {'keys': 'mingtiankaihui'}, Config(max_calls=1))
         self.assertTrue(result['trace']['limited'])
         self.assertEqual(result['candidates'], [])
+
+    def test_a_required_digit_outside_top_k_can_complete_the_sentence(self):
+        model = TokenModel({(): [(1, '请把', -0.3)], (1,): [(2, '我', -0.1), (3, '3', -20.0)]})
+
+        def post(path, payload):
+            if 'logit_bias' in payload:
+                self.assertEqual(payload['prompt'], [0, 1])
+                self.assertEqual(payload['logit_bias'], [[3, 100]])
+                return {'completion_probabilities': [{'id': 3, 'bytes': [51], 'logprob': -20.0}]}
+            return model(path, payload)
+
+        vocab = Vocabulary([b'', '请把'.encode(), '我'.encode(), b'3'])
+        result = decode(post, {'keys': 'qingba3'}, Config(top_k=1), vocabulary=vocab)
+        self.assertEqual(result['candidates'][0]['text'], '请把3')
+        self.assertAlmostEqual(result['candidates'][0]['lm_score'], -20.3)
+        self.assertEqual(result['segments'][-1]['kind'], 'literal')
 
     def test_bad_budgets_and_empty_input_are_rejected(self):
         for config in ({'beam': 0}, {'errors': -1}, {'input_weight': float('nan')}):
