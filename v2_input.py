@@ -1,0 +1,78 @@
+"""Position-preserving, open-vocabulary input alignment for V2 search."""
+
+import re
+from dataclasses import replace
+
+from pinyin import CJK
+from structured_input import InputGraph
+
+
+class V2InputGraph(InputGraph):
+    def __init__(self, keys, context='', memory=(), max_errors=4, lexicon=None, copy_weight=1.0, boundary_weight=0.3):
+        self.original = keys
+        self.positions = [index for index, char in enumerate(keys) if char != ' ']
+        compact = ''.join(keys[index] for index in self.positions)
+        super().__init__(compact, context, memory, max_errors=max_errors, lexicon=lexicon)
+        self.copy_weight = copy_weight
+        self.boundary_weight = boundary_weight
+        self.boundaries = {index for index in range(1, len(self.positions))
+                           if self.positions[index] > self.positions[index - 1] + 1}
+        self.words = {}
+        for start in range(len(compact)):
+            if compact[start].isascii() and compact[start].isalpha():
+                end = start
+                while end < len(compact) and compact[end].isascii() and compact[end].isalnum():
+                    end += 1
+                self.words[start] = [compact[start:stop] for stop in range(start + 1, end + 1)]
+
+    def transition(self, state, end, text, reading, cost, operation, tail=''):
+        following = super().transition(state, end, text, reading, cost, operation, tail)
+        if following is None:
+            return None
+        crossed = sum(state.position < boundary < end for boundary in self.boundaries)
+        edges = list(following.path)
+        edges[-1] = {**edges[-1], 'boundary_cost': crossed * self.boundary_weight}
+        return replace(following, path=tuple(edges))
+
+    def penalty(self, state):
+        copy_cost = sum(len(edge['text']) * self.copy_weight for edge in state.path
+                        if edge['operation'] == 'literal' and re.fullmatch('[a-z]', edge['text']))
+        boundary_cost = sum(edge.get('boundary_cost', 0) for edge in state.path)
+        return state.cost + state.reading_cost + copy_cost + boundary_cost
+
+    def merge(self, states):
+        best = {}
+        for state in states:
+            if state is None:
+                continue
+            key = (state.position, state.errors, state.literal_tail, state.progress,
+                   tuple((edge['start'], edge['end']) for edge in state.path if edge['operation'] == 'literal'))
+            if key not in best or self.penalty(state) < self.penalty(best[key]):
+                best[key] = state
+        return list(best.values())
+
+    def segments(self, state):
+        result = []
+        for edge in state.path:
+            start, end = edge['start'], edge['end']
+            if not edge['text']:
+                if result:
+                    result[-1]['end'] = self.positions[end - 1] + 1
+                    result[-1]['operations'].append(dict(edge))
+                continue
+            kind = 'pinyin' if CJK.fullmatch(edge['text']) and edge['operation'] != 'literal' else 'literal'
+            item = {'start': self.positions[start], 'end': self.positions[end - 1] + 1,
+                    'value': edge['reading'] if kind == 'pinyin' else edge['text'],
+                    'kind': kind, 'operations': [dict(edge)]}
+            if (result and result[-1]['kind'] == kind == 'literal' and start not in self.boundaries
+                    and result[-1]['end'] == item['start']):
+                result[-1]['value'] += item['value']
+                result[-1]['end'] = item['end']
+                result[-1]['operations'].extend(item['operations'])
+            else:
+                result.append(item)
+        if result:
+            result[0]['start'] = self.positions[0]
+        for item in result:
+            item['raw'] = self.original[item['start']:item['end']]
+        return result

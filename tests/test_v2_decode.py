@@ -1,0 +1,72 @@
+import unittest
+
+from tests.test_structured import FakeModel
+from v2_decode import Config, decode
+from v2_input import V2InputGraph
+
+
+class V2InputTests(unittest.TestCase):
+    def test_grouping_preserves_source_coordinates_and_boundary_evidence(self):
+        graph = V2InputGraph('ming tian')
+        states = graph.advance(graph.initial(), '明天')
+        endings = graph.complete(states, 2)
+        self.assertTrue(endings)
+        best = min(endings, key=graph.penalty)
+        segments = graph.segments(best)
+        self.assertEqual([segment['raw'] for segment in segments], ['ming', 'tian'])
+        self.assertEqual([(segment['start'], segment['end']) for segment in segments], [(0, 4), (5, 9)])
+        self.assertEqual(graph.penalty(best), 0)
+
+    def test_unknown_english_can_start_inside_a_pinyin_run(self):
+        graph = V2InputGraph('shishiviterbisuanfa')
+        states = graph.advance(graph.initial(), '试试viterbi算法')
+        best = min(graph.complete(states, 6), key=graph.penalty)
+        segments = graph.segments(best)
+        self.assertIn({'kind': 'literal', 'value': 'viterbi'},
+                      [{key: item[key] for key in ('kind', 'value')} for item in segments])
+        self.assertEqual(''.join(segment['raw'] for segment in segments), graph.original)
+
+    def test_punctuation_and_combined_emoji_are_literal(self):
+        graph = V2InputGraph('nihao，🧑🏽‍💻☕️')
+        self.assertTrue(graph.complete(graph.advance(graph.initial(), '你好，🧑🏽‍💻☕️'), 2))
+        self.assertFalse(graph.complete(graph.advance(graph.initial(), '你好,🧑🏽‍💻☕️'), 2))
+        self.assertFalse(graph.complete(graph.advance(graph.initial(), '你好。'), 2))
+
+    def test_local_edits_preserve_alternative_readings(self):
+        for keys, text in [('mingtina', '明天'), ('zengzai', '正在'), ('souduo', '搜索')]:
+            graph = V2InputGraph(keys)
+            self.assertTrue(graph.complete(graph.advance(graph.initial(), text), len(text)), (keys, text))
+
+
+class V2SearchTests(unittest.TestCase):
+    def test_search_owns_decoding_and_never_uses_chat_generation(self):
+        model = FakeModel({(): [(1, '明天', -0.1)], (1,): [(2, '开会', -0.1), (3, '开户', -6)]})
+        result = decode(model, {'keys': 'mingtian kaihu', 'context': '项目进度'}, Config(max_calls=16))
+        self.assertEqual(result['candidates'][0]['text'], '明天开会')
+        self.assertTrue(result['segments'])
+        self.assertEqual(result['trace']['model_generation_calls'], 0)
+        self.assertTrue(all(path in ('/apply-template', '/tokenize', '/completion') for path, payload in model.calls))
+        self.assertTrue(all(payload['n_predict'] == 1 for path, payload in model.calls if path == '/completion'))
+
+    def test_completion_preserves_open_word_tokens(self):
+        model = FakeModel({(): [(1, '试试', -0.1)], (1,): [(2, 'v', -0.1)],
+                           (1, 2): [(3, 'iter', -0.1)], (1, 2, 3): [(4, 'bi', -0.1)]})
+        result = decode(model, {'keys': 'shishiviterbi'}, Config(beam=2, max_calls=16))
+        self.assertEqual(result['candidates'][0]['text'], '试试viterbi')
+        self.assertIn('viterbi', [item['value'] for item in result['segments']])
+
+    def test_budget_exhaustion_has_explicit_result(self):
+        result = decode(FakeModel({(): [(1, '明天', -0.1)]}), {'keys': 'mingtiankaihui'}, Config(max_calls=1))
+        self.assertTrue(result['trace']['limited'])
+        self.assertEqual(result['candidates'], [])
+
+    def test_bad_budgets_and_empty_input_are_rejected(self):
+        for config in ({'beam': 0}, {'errors': -1}, {'input_weight': float('nan')}):
+            with self.subTest(config=config), self.assertRaises(ValueError):
+                Config(**config)
+        with self.assertRaises(ValueError):
+            decode(FakeModel({}), {'keys': '  '})
+
+
+if __name__ == '__main__':
+    unittest.main()
