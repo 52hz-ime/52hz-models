@@ -99,4 +99,17 @@ uv run python -B -m unittest discover -s tests -p test_first_stage_cases.py -v
 
 现有对照入口位于模型仓库的 experiments/first_stage_probe.py、experiments/first_stage_candidates.py、experiments/first_stage_feedback.py 和 experiments/first_stage_rescore.py。各脚本支持 --help，运行参数与结果解释记录在 [iter-06](../../../../52hz-docs/docs/iter-06-first-stage-design.md)。
 
+### 固定转写后端
+
+strict-transcription-v2 位于 experiments/second_stage.py，接收完整类型化序列，使用精确读音与字面复制的生成约束，再独立检查输出。标点、英文大小写、数字、其他语言与 emoji 由字面片段保留，阶段一在实验中承担拼音纠错。
+
+experiments/second_stage_probe.py 提供人工参考和冻结自动输出的对照，默认单列 017—019。报告 target_reachable、全文是否正确、invalid_representation 与 backend_failure，便于定位第一阶段信息损失和第二阶段同音选字问题。
+
+```sh
+uv run python experiments/second_stage_probe.py runs/iter-06/strict-transcription-new \
+  --source runs/iter-06/aligned-20261230/responses.jsonl
+```
+
+人工参考使用评分标注进行校准，自动路径读取保存的阶段一片段。运行目录中记录模型、固定示例、后端源码指纹和完整请求。该后端的契约与旧版允许纠错的第二阶段不同，结果需注明后端版本与测试范围。
+
 设计背景见 [Structure V2](../../../../52hz-docs/docs/structured-decoding-v2.md)。
