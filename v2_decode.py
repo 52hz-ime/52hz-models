@@ -81,7 +81,7 @@ class ForwardModel:
         self.selected_scores[prefix, token_id] = rows[0]
         return rows[0]
 
-    def distribution(self, prefix, count=None):
+    def distribution(self, prefix, count=None, *, cache=True):
         count = count or self.config.top_k
         if prefix in self.cache and self.cache[prefix][0] >= count:
             return self.cache[prefix][1]
@@ -97,17 +97,34 @@ class ForwardModel:
                 not math.isfinite(rows[0].get('logprob', float('nan'))) or rows[0]['logprob'] > 0):
             raise ValueError('backend must return raw next-token probabilities and EOS')
         self.calls.append({'prefix': list(prefix), 'top_k': count, 'ms': round((perf_counter() - started) * 1000)})
-        self.cache[prefix] = count, rows[0]
+        if cache:
+            self.cache[prefix] = count, rows[0]
         return rows[0]
 
     def token_scores(self, prefix, token_ids):
         row = self.distribution(prefix)
         scores = {item['id']: item for item in row.get('top_logprobs', [])}
         missing = set(token_ids) - scores.keys()
-        missing -= {token_id for tokens, token_id in self.selected_scores if tokens == prefix}
-        if missing:
-            for token_id in sorted(missing):
+        raw_ids = set()
+        for token_id in sorted(missing):
+            if (prefix, token_id) in self.selected_scores:
+                continue
+            try:
+                self.token_bytes[token_id].decode('utf-8')
+            except UnicodeDecodeError:
+                raw_ids.add(token_id)
+            else:
                 self.targeted_score(prefix, token_id)
+        if raw_ids:
+            # Byte fragments cannot be requested with a Unicode grammar. Keep only
+            # the requested entries so the fallback never widens the search Top-k.
+            full = self.distribution(prefix, len(self.token_bytes), cache=False)
+            for item in full.get('top_logprobs', []):
+                if item['id'] in raw_ids:
+                    self.selected_scores[prefix, item['id']] = item
+                    raw_ids.remove(item['id'])
+            if raw_ids:
+                raise ValueError(f'raw byte Token probabilities unavailable for {sorted(raw_ids)}')
         return [scores.get(token_id) or self.selected_scores.get((prefix, token_id)) for token_id in token_ids]
 
     def score_text(self, text):
@@ -185,6 +202,19 @@ def pop_best(agenda, graph, config):
     return best
 
 
+def record_completion(completed, graph, config, endings, text, tokens, lm_score, eos, *, canonical=False):
+    alignment = min(endings, key=graph.penalty)
+    penalty = graph.penalty(alignment)
+    score = lm_score + eos - config.input_weight * penalty
+    if text in completed and completed[text]['score'] >= score:
+        return
+    completed[text] = {
+        'text': text, 'tokens': list(tokens), 'lm_score': lm_score, 'eos_score': eos,
+        'score': score, 'input_cost': alignment.cost, 'reading_cost': alignment.reading_cost,
+        'penalty': penalty, 'errors': alignment.errors, 'segments': graph.segments(alignment),
+        'alignment': list(alignment.path), 'canonical': canonical}
+
+
 def decode(post, row, config=None, lexicon=None, vocabulary=None):
     config = config or Config()
     if not isinstance(row.get('keys'), str) or not row['keys'].strip():
@@ -215,15 +245,8 @@ def decode(post, row, config=None, lexicon=None, vocabulary=None):
             if hypothesis.text and not hypothesis.pending:
                 endings = graph.complete(hypothesis.states, len(CJK.findall(hypothesis.text)))
                 if endings:
-                    alignment = min(endings, key=graph.penalty)
-                    record = {'text': hypothesis.text, 'tokens': list(hypothesis.tokens),
-                              'score': hypothesis.lm_score + row_scores['logprob'] - config.input_weight * graph.penalty(alignment),
-                              'lm_score': hypothesis.lm_score, 'eos_score': row_scores['logprob'],
-                              'input_cost': alignment.cost, 'reading_cost': alignment.reading_cost,
-                              'penalty': graph.penalty(alignment), 'errors': alignment.errors,
-                              'segments': graph.segments(alignment), 'alignment': list(alignment.path)}
-                    if hypothesis.text not in completed or record['score'] > completed[hypothesis.text]['score']:
-                        completed[hypothesis.text] = record
+                    record_completion(completed, graph, config, endings, hypothesis.text, hypothesis.tokens,
+                                      hypothesis.lm_score, row_scores['logprob'])
             active = [state for state in hypothesis.states if state.position < len(graph.keys)]
             if not active:
                 continue
@@ -237,6 +260,10 @@ def decode(post, row, config=None, lexicon=None, vocabulary=None):
                     canonical, lm_score, eos = model.score_text(text)
                     states = graph.rescore_readings(states, text)
                     following.append(Hypothesis(tuple(canonical), text, b'', lm_score, states, 0.0))
+                    direct_endings = graph.complete(states, len(CJK.findall(text)))
+                    if direct_endings:
+                        record_completion(completed, graph, config, direct_endings, text, canonical, lm_score, eos,
+                                          canonical=True)
                     # Complete a short dictionary suffix in the same lookahead window, so a low
                     # probability English prefix can receive its following Chinese evidence.
                     suffixes = {word for state in states if state.position < len(graph.keys) and not state.literal_tail
@@ -248,16 +275,8 @@ def decode(post, row, config=None, lexicon=None, vocabulary=None):
                         endings = graph.complete(endings, len(CJK.findall(full_text)))
                         if not endings:
                             continue
-                        full_tokens, full_score, full_eos = model.score_text(full_text)
-                        alignment = min(endings, key=graph.penalty)
-                        candidate = {
-                            'text': full_text, 'tokens': full_tokens, 'lm_score': full_score, 'eos_score': full_eos,
-                            'score': full_score + full_eos - config.input_weight * graph.penalty(alignment),
-                            'input_cost': alignment.cost, 'reading_cost': alignment.reading_cost,
-                            'penalty': graph.penalty(alignment), 'errors': alignment.errors,
-                            'segments': graph.segments(alignment), 'alignment': list(alignment.path), 'canonical': True}
-                        if full_text not in completed or candidate['score'] > completed[full_text]['score']:
-                            completed[full_text] = candidate
+                        record_completion(completed, graph, config, endings, full_text, *model.score_text(full_text),
+                                          canonical=True)
             tokens = list(row_scores.get('top_logprobs', []))
             if vocabulary is not None and not hypothesis.pending:
                 additions = vocabulary.candidates(graph, active, config.input_tokens)

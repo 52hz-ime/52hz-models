@@ -54,6 +54,38 @@ class V2InputTests(unittest.TestCase):
             graph = V2InputGraph(keys)
             self.assertTrue(graph.complete(graph.advance(graph.initial(), text), len(text)), (keys, text))
 
+    def test_user_separated_foreign_group_remains_a_weighted_literal_alternative(self):
+        graph = V2InputGraph('mingtianjian mañana')
+        copied = graph.complete(graph.advance(graph.initial(), '明天见mañana'), 3)
+        edited = graph.complete(graph.advance(graph.initial(), '明天见ñana'), 3)
+        self.assertTrue(copied)
+        self.assertTrue(edited)
+        self.assertLess(min(map(graph.penalty, copied)), min(map(graph.penalty, edited)))
+
+    def test_type_cost_only_applies_to_the_user_delimited_word(self):
+        self.assertFalse(V2InputGraph(' qingCodexkan ').literal_evidence)
+        graph = V2InputGraph(' qing  Codex kan ')
+        self.assertEqual(graph.literal_evidence, set(range(4, 9)))
+        self.assertEqual(graph.groups[4], 'Codex')
+
+    def test_partial_utf8_tokens_can_be_scored_from_the_raw_distribution(self):
+        def post(path, payload):
+            if path == '/apply-template':
+                return {'prompt': 'background'}
+            if path == '/tokenize':
+                return {'tokens': [0]}
+            options = [{'id': 2, 'bytes': [65], 'logprob': -0.1}]
+            if payload['n_probs'] > 2:
+                options.append({'id': 1, 'bytes': [240, 159], 'logprob': -12})
+            return {'completion_probabilities': [{'id': 99, 'bytes': [], 'logprob': -3, 'top_logprobs': options}]}
+        model = ForwardModel(post, '', [], Config(top_k=1))
+        model.token_bytes = [b'', bytes([240, 159]), b'A']
+        result = model.token_scores((), [1])
+        self.assertEqual(result[0]['logprob'], -12)
+        self.assertEqual(model.token_scores((), [1]), result)
+        self.assertEqual(len(model.calls), 2)
+        self.assertEqual(len(model.distribution(())['top_logprobs']), 1)
+
 
 class V2SearchTests(unittest.TestCase):
     def test_targeted_scoring_preserves_unmasked_probability_and_requested_token_identity(self):

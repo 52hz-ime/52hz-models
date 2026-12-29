@@ -64,6 +64,17 @@ class V2VocabularyTests(unittest.TestCase):
         self.assertEqual(sum(len(segment['operations']) for segment in grouped),
                          sum(len(segment['operations']) for segment in segments))
 
+    def test_user_boundary_preserves_unknown_mixed_case_foreign_word_and_emoji_tail(self):
+        vocab = Vocabulary(['试试'.encode(), b'Z', b'yl', b'un', b'ex'])
+        for keys, prefix, literal in [('shishi Zylunex', '试试', 'Zylunex'),
+                                      ('shishi Zylunex suanfa', '试试', 'Zylunex'),
+                                      ('shishi 🧑🏽‍💻☕️ suanfa', '试试', '🧑🏽‍💻☕️'),
+                                      ('mingtianjian mañana', '明天见', 'mañana'),
+                                      ('woxiangxiuxi 🧑🏽‍💻☕️', '我想休息', '🧑🏽‍💻☕️')]:
+            graph = V2InputGraph(keys)
+            states = graph.advance(graph.initial(), prefix)
+            self.assertIn(literal, vocab.literal_spans(graph, states))
+
 
 if __name__ == '__main__':
     unittest.main()

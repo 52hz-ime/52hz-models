@@ -177,9 +177,12 @@ class Vocabulary:
                 continue
             run = ''
             for char in graph.keys[start:]:
-                if not char.isascii() or not char.isalpha():
+                if not char.isalpha() or CJK.fullmatch(char):
                     break
                 run += char
+            group = graph.groups.get(start)
+            if group and (start in graph.literal_evidence or (not group[0].isascii() and not CJK.fullmatch(group[0]))):
+                found[group] = (graph.penalty(state), -float('inf'), False, -len(group))
             if len(run) < 2:
                 continue
             try:

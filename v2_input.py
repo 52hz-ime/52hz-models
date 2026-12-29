@@ -17,6 +17,20 @@ class V2InputGraph(InputGraph):
         self.boundary_weight = boundary_weight
         self.boundaries = {index for index in range(1, len(self.positions))
                            if self.positions[index] > self.positions[index - 1] + 1}
+        # A user-separated alphabetic group with case or foreign-letter evidence has a
+        # strong literal interpretation. Alternatives remain available at finite cost.
+        self.literal_evidence = set()
+        self.groups = {}
+        start = 0
+        for end in [*sorted(self.boundaries), len(compact)]:
+            value = compact[start:end]
+            if self.boundaries:
+                self.groups[start] = value
+            start = end
+        for start, value in self.groups.items():
+            if (value.isalpha() and not any(CJK.fullmatch(char) for char in value)
+                    and (any(char.isupper() for char in value) or not value.isascii())):
+                self.literal_evidence.update(range(start, start + len(value)))
         self.words = {}
         for start in range(len(compact)):
             if compact[start].isascii() and compact[start].isalpha():
@@ -30,8 +44,11 @@ class V2InputGraph(InputGraph):
         if following is None:
             return None
         crossed = sum(state.position < boundary < end for boundary in self.boundaries)
+        type_cost = 0.0
+        if operation != 'literal':
+            type_cost = 4.0 * sum(index in self.literal_evidence for index in range(state.position, end))
         edges = list(following.path)
-        edges[-1] = {**edges[-1], 'boundary_cost': crossed * self.boundary_weight}
+        edges[-1] = {**edges[-1], 'boundary_cost': crossed * self.boundary_weight, 'type_cost': type_cost}
         return replace(following, path=tuple(edges))
 
     def penalty(self, state):
@@ -42,7 +59,8 @@ class V2InputGraph(InputGraph):
                 copy_cost += self.copy_weight * (0.1 if in_word else 1.5)
             in_word = copying
         boundary_cost = sum(edge.get('boundary_cost', 0) for edge in state.path)
-        return state.cost + state.reading_cost + copy_cost + boundary_cost
+        type_cost = sum(edge.get('type_cost', 0) for edge in state.path)
+        return state.cost + state.reading_cost + copy_cost + boundary_cost + type_cost
 
     def merge(self, states):
         best = {}
