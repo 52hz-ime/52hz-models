@@ -3,7 +3,7 @@ import unittest
 from experiments.first_stage_search import key_variants
 from syllables import ACCENT, SYLLABLES, accent_partners
 from tests.test_structured import FakeModel
-from v2_decode import Config, ForwardModel, Hypothesis, decode, enqueue
+from v2_decode import Config, ForwardModel, Hypothesis, decode, enqueue, pop_best
 from structured_input import Alignment
 from v2_input import V2InputGraph
 from v2_vocab import Vocabulary
@@ -131,6 +131,21 @@ class V2InputTests(unittest.TestCase):
         enqueue(agenda, hypothesis, unfiltered, Config())
         self.assertTrue(agenda)
         self.assertNotIn('maximum_suffix_chars', unfiltered.__dict__)
+
+    def test_schedule_keeps_input_cost_outside_language_length_average(self):
+        graph = V2InputGraph('zhemangmangrenhai')
+        clean = Hypothesis((1,), '这', b'', -7.0, [Alignment(position=3)], -7.0)
+        noisy = Hypothesis((2,), '茫茫', b'', -11.0, [Alignment(position=11, cost=3.3)], -17.6)
+        agenda = {(3, 'pinyin'): {(1,): clean}, (11, 'pinyin'): {(2,): noisy}}
+        self.assertEqual(pop_best(agenda, graph, Config()).text, '这')
+
+    def test_position_beam_preserves_a_low_error_interpretation(self):
+        graph = V2InputGraph('tai')
+        agenda = {}
+        for token, score, errors in [(1, -0.1, 1), (2, -0.2, 1), (3, -5.0, 0)]:
+            state = Alignment(position=3, errors=errors, cost=errors)
+            enqueue(agenda, Hypothesis((token,), '太', b'', score, [state], 0), graph, Config(beam=2))
+        self.assertIn((3,), agenda[3, 'pinyin'])
 
     def test_expansion_cache_preserves_paths_through_reading_rescore(self):
         graph = V2InputGraph('women mingtian')

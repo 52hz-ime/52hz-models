@@ -233,13 +233,24 @@ def enqueue(agenda, hypothesis, graph, config):
             branch.states = graph.merge(existing.states + states)
             branch.score = branch.lm_score - config.input_weight * min(map(graph.penalty, branch.states))
         bucket[branch.tokens] = branch
-        agenda[bucket_key] = dict(sorted(bucket.items(), key=lambda item: (-item[1].score, item[0]))[:config.beam])
+        ordered = sorted(bucket.items(), key=lambda item: (-item[1].score, item[0]))
+        # Preserve one low-edit interpretation at each position even when its
+        # current language prefix is less common than a noisy alternative.
+        low_error = min(bucket.items(), key=lambda item: (
+            min(state.errors for state in item[1].states),
+            min(map(graph.penalty, item[1].states)), -item[1].score, item[0]))
+        retained = dict(ordered[:config.beam])
+        if low_error[0] not in retained:
+            retained.pop(next(reversed(retained)))
+            retained[low_error[0]] = low_error[1]
+        agenda[bucket_key] = retained
 
 
 def pop_best(agenda, graph, config):
     def priority(item):
         position = max(state.position for state in item.states)
-        value = item.score / max(1, position) if config.progress_schedule else item.score
+        value = (item.lm_score / max(1, position)
+                 - config.input_weight * min(map(graph.penalty, item.states))) if config.progress_schedule else item.score
         return value, position
     best = max((item for bucket in agenda.values() for item in bucket.values()),
                key=priority)
@@ -415,7 +426,7 @@ def decode(post, row, config=None, lexicon=None, vocabulary=None):
                       'score_units': model.score_units,
                       'model_evaluations': model.model_evaluations,
                       'steps': steps, 'limited': limited, 'events': events, 'token_paths': 'canonical_finalists',
-                      'bound_pruned': bound_pruned, 'schedule': 'input_progress' if config.progress_schedule else 'raw_score',
+                      'bound_pruned': bound_pruned, 'schedule': 'language_progress_with_input_cost' if config.progress_schedule else 'raw_score',
                       'search_stop': search_stop, 'infeasible_pruned': graph.infeasible_pruned,
                       'completed_before_rescore': len(completed), 'finalists_before_rescore': finalists_before_rescore,
                       'rescore_budget_hit': rescore_budget_hit,
