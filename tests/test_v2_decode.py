@@ -184,6 +184,15 @@ class V2InputTests(unittest.TestCase):
 
 
 class V2SearchTests(unittest.TestCase):
+    def test_lookahead_budget_is_local_and_normal_expansion_can_continue(self):
+        model = TokenModel({(): [(1, '明天', -0.1)], (1,): [(2, '开会', -0.1)]})
+        forward = ForwardModel(model, '', [], Config(max_calls=16, lookahead_fraction=0.125))
+        self.assertIsNone(forward.score_lookahead('明天开会'))
+        self.assertEqual(forward.lookahead_units, 2)
+        self.assertIsNone(forward.lookahead_limit)
+        self.assertTrue(forward.distribution((1, 2)))
+        self.assertEqual(forward.lookahead_skipped, 1)
+
     def test_batched_scores_share_a_request_and_preserve_legacy_scoring_budget(self):
         calls = []
 

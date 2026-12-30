@@ -27,6 +27,8 @@ class Config:
     input_tokens: int = 6
     prune_infeasible: bool = False
     raw_scores: bool = False
+    schedule_cost_weight: float = 0.5
+    lookahead_fraction: float = 0.25
 
     def __post_init__(self):
         if type(self.prune_infeasible) is not bool:
@@ -39,11 +41,17 @@ class Config:
         if type(self.errors) is not int or self.errors < 0:
             raise ValueError('errors must be a nonnegative integer')
         if any(not math.isfinite(value) or value < 0 for value in
-               (self.input_weight, self.copy_weight, self.boundary_weight)):
+               (self.input_weight, self.copy_weight, self.boundary_weight, self.schedule_cost_weight)):
             raise ValueError('weights must be finite and nonnegative')
+        if not math.isfinite(self.lookahead_fraction) or not 0 <= self.lookahead_fraction <= 1:
+            raise ValueError('lookahead_fraction must be between zero and one')
 
 
 class BudgetExceeded(Exception):
+    pass
+
+
+class LookaheadLimit(Exception):
     pass
 
 
@@ -56,6 +64,9 @@ class ForwardModel:
         self.model_evaluations = 0
         self.cache = {}
         self.reserved = 0
+        self.lookahead_limit = None
+        self.lookahead_units = 0
+        self.lookahead_skipped = 0
         self.selected_scores = {}
         self.token_bytes = None
         self.text_scores = {}
@@ -65,6 +76,8 @@ class ForwardModel:
         self.prompt = post('/tokenize', {'content': formatted['prompt'], 'add_special': True, 'parse_special': True})['tokens']
 
     def targeted_score(self, prefix, token_id):
+        if self.lookahead_limit is not None and self.score_units >= self.lookahead_limit:
+            raise LookaheadLimit()
         if self.score_units >= self.config.max_calls - self.reserved:
             raise BudgetExceeded()
         if self.token_bytes is None:
@@ -95,6 +108,8 @@ class ForwardModel:
         count = count or self.config.top_k
         if prefix in self.cache and self.cache[prefix][0] >= count:
             return self.cache[prefix][1]
+        if self.lookahead_limit is not None and self.score_units >= self.lookahead_limit:
+            raise LookaheadLimit()
         if self.score_units >= self.config.max_calls - self.reserved:
             raise BudgetExceeded()
         started = perf_counter()
@@ -131,6 +146,10 @@ class ForwardModel:
                 available = self.config.max_calls - self.reserved - self.score_units
                 if available <= 0:
                     raise BudgetExceeded()
+                if self.lookahead_limit is not None:
+                    available = min(available, self.lookahead_limit - self.score_units)
+                    if available <= 0:
+                        raise LookaheadLimit()
                 selected = requested[:available]
                 started = perf_counter()
                 packet = self.post('/completion', {
@@ -153,6 +172,8 @@ class ForwardModel:
                                    'cache_hit': packet['score_cache_hit'],
                                    'ms': round((perf_counter() - started) * 1000)})
                 if len(selected) < len(requested):
+                    if self.lookahead_limit is not None and self.score_units >= self.lookahead_limit:
+                        raise LookaheadLimit()
                     raise BudgetExceeded()
             return [scores.get(token_id) or self.selected_scores.get((prefix, token_id)) for token_id in token_ids]
         raw_ids = set()
@@ -176,6 +197,19 @@ class ForwardModel:
             if raw_ids:
                 raise ValueError(f'raw byte Token probabilities unavailable for {sorted(raw_ids)}')
         return [scores.get(token_id) or self.selected_scores.get((prefix, token_id)) for token_id in token_ids]
+
+    def score_lookahead(self, text):
+        remaining = int(self.config.max_calls * self.config.lookahead_fraction) - self.lookahead_units
+        before = self.score_units
+        self.lookahead_limit = self.score_units + max(0, remaining)
+        try:
+            return self.score_text(text)
+        except LookaheadLimit:
+            self.lookahead_skipped += 1
+            return None
+        finally:
+            self.lookahead_units += self.score_units - before
+            self.lookahead_limit = None
 
     def score_text(self, text):
         if text in self.text_scores:
@@ -250,7 +284,7 @@ def pop_best(agenda, graph, config):
     def priority(item):
         position = max(state.position for state in item.states)
         value = (item.lm_score / max(1, position)
-                 - config.input_weight * min(map(graph.penalty, item.states))) if config.progress_schedule else item.score
+                 - config.schedule_cost_weight * config.input_weight * min(map(graph.penalty, item.states))) if config.progress_schedule else item.score
         return value, position
     best = max((item for bucket in agenda.values() for item in bucket.values()),
                key=priority)
@@ -326,7 +360,10 @@ def decode(post, row, config=None, lexicon=None, vocabulary=None):
                     if not states:
                         continue
                     text = hypothesis.text + value
-                    canonical, lm_score, eos = model.score_text(text)
+                    scored = model.score_lookahead(text)
+                    if scored is None:
+                        continue
+                    canonical, lm_score, eos = scored
                     states = graph.rescore_readings(states, text)
                     following.append(Hypothesis(tuple(canonical), text, b'', lm_score, states, 0.0))
                     direct_endings = graph.complete(states, len(CJK.findall(text)))
@@ -344,8 +381,9 @@ def decode(post, row, config=None, lexicon=None, vocabulary=None):
                         endings = graph.complete(endings, len(CJK.findall(full_text)))
                         if not endings:
                             continue
-                        record_completion(completed, graph, config, endings, full_text, *model.score_text(full_text),
-                                          canonical=True)
+                        scored = model.score_lookahead(full_text)
+                        if scored is not None:
+                            record_completion(completed, graph, config, endings, full_text, *scored, canonical=True)
             tokens = list(row_scores.get('top_logprobs', []))
             if vocabulary is not None and not hypothesis.pending:
                 additions = vocabulary.candidates(graph, active, config.input_tokens)
@@ -431,6 +469,7 @@ def decode(post, row, config=None, lexicon=None, vocabulary=None):
                       'completed_before_rescore': len(completed), 'finalists_before_rescore': finalists_before_rescore,
                       'rescore_budget_hit': rescore_budget_hit,
                       'recovered_completions': recovered,
+                      'lookahead_score_units': model.lookahead_units, 'lookahead_skipped': model.lookahead_skipped,
                       'vocabulary_index': vocabulary is not None,
                       'vocabulary_sha256': vocabulary.fingerprint if vocabulary is not None else None,
                       'ms': round((perf_counter() - started) * 1000), 'config': config.__dict__}}
