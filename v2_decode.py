@@ -33,6 +33,8 @@ class Config:
     im_scale: float = 0.0
 
     def __post_init__(self):
+        if type(self.im_recall) is not bool:
+            raise ValueError('im_recall must be boolean')
         if type(self.prune_infeasible) is not bool:
             raise ValueError('prune_infeasible must be boolean')
         if type(self.raw_scores) is not bool:
@@ -286,13 +288,14 @@ def priority(item, graph, config):
     position = max(state.position for state in item.states)
     if not config.progress_schedule:
         return item.score, position
-    cost = min(map(graph.penalty, item.states))
     if config.im_recall and config.im_scale:
         # Limit how far a single rare edit can delay an otherwise fluent prefix.
         # Full channel costs still apply to Beam selection and final ranking.
-        cost = min(graph.penalty(state) - state.cost + min(state.cost, 1.2 * state.errors)
+        cost = min(graph.penalty(state) - state.cost + state.scheduled_edits
                    for state in item.states)
         cost += 0.3 * graph.remaining_edits[position]
+    else:
+        cost = min(map(graph.penalty, item.states))
     value = item.lm_score / max(1, position) - config.schedule_cost_weight * config.input_weight * cost
     return value, position
 
@@ -480,6 +483,7 @@ def decode(post, row, config=None, lexicon=None, vocabulary=None, input_model=No
     return {'segments': candidates[0]['segments'] if candidates else [], 'candidates': candidates,
             'trace': {'model_generation_calls': 0, 'forward_calls': len(model.calls), 'forward': model.calls,
                       'im_proposals': getattr(graph, 'proposals', None),
+                      'im_remaining_edits': getattr(graph, 'remaining_edits', None),
                       'score_units': model.score_units,
                       'model_evaluations': model.model_evaluations,
                       'steps': steps, 'limited': limited, 'events': events, 'token_paths': 'canonical_finalists',

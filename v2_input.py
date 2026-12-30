@@ -6,8 +6,13 @@ from functools import cached_property
 
 from pinyin import CJK
 from structured_input import Alignment, InputGraph
-from syllables import ACCENT, SYLLABLES, accent_partners
+from syllables import ACCENT, MISSING, NEIGHBOR, SWAPPED, SYLLABLES, accent_partners
 from verify import FLOOR, SHARE
+
+
+# Per-operation caps apply only to queue priority. A non-adjacent substitution
+# should not get the same scheduling discount as a neighboring key.
+SCHEDULE_CAPS = {'accent': ACCENT, 'swap': SWAPPED, 'duplicate': 0.9, 'missing': MISSING, 'substitute': 2.4}
 
 
 @dataclass(frozen=True)
@@ -18,6 +23,7 @@ class V2Alignment(Alignment):
     copying: bool = False
     literal_spans: tuple = ()
     syllables: int = 0
+    scheduled_edits: float = 0.0
 
 
 class V2InputGraph(InputGraph):
@@ -165,10 +171,14 @@ class V2InputGraph(InputGraph):
         literal_spans = state.literal_spans
         if operation == 'literal':
             literal_spans += ((state.position, end),)
+        scheduled_edits = state.scheduled_edits
+        if cost and hasattr(self, 'skip_cost'):
+            cap = SCHEDULE_CAPS.get(operation, NEIGHBOR)
+            scheduled_edits += min(cap, cost)
         return V2Alignment(end, errors, state.cost + cost, tail, state.progress, state.path + (edge,), 0.0,
                            copy_cost, state.boundary_cost + edge['boundary_cost'],
                            state.type_cost + type_cost, copying, literal_spans,
-                           state.syllables + bool(CJK.fullmatch(text)))
+                           state.syllables + bool(CJK.fullmatch(text)), scheduled_edits)
 
     def penalty(self, state):
         if isinstance(state, V2Alignment):

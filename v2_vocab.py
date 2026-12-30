@@ -190,16 +190,16 @@ class Vocabulary:
             if len(selected) >= limit:
                 break
             selected[token_id] = rank
+        result = [(token_id, rank[2]) for token_id, rank in selected.items()]
         if hasattr(graph, 'proposals'):
             # Share the same Chinese quota with the statistical channel.
             proposed = proposed_tokens(graph, states, self.by_keys)[:min(2, limit)]
             keep = list(dict.fromkeys(proposed + list(selected)))[:limit]
-            selected = {token_id: (0, 0, self.tokens[token_id].decode()) for token_id in keep}
+            result = [(token_id, self.tokens[token_id].decode()) for token_id in keep]
         ordered_literals = sorted(literals.items(), key=lambda item: item[1])
         shortest = sorted(ordered_literals, key=lambda item: (item[1][0], len(item[1][2]), item[1]))[:1]
-        for token_id, rank in ordered_literals[:2] + shortest:
-            selected[token_id] = rank
-        result = [(token_id, rank[2]) for token_id, rank in selected.items()]
+        for token_id, rank in dict(ordered_literals[:2] + shortest).items():
+            result.append((token_id, rank[2]))
         # A required digit or punctuation mark can fall outside the model Top-k.
         # Ask for its original probability at each reachable input position.
         symbols = {graph.keys[state.position] for state in states if state.position < len(graph.keys)}

@@ -76,6 +76,24 @@ class InputModelTests(unittest.TestCase):
         self.assertAlmostEqual(value, -2 / 4 - 0.25 * 2 * 1.2)
         self.assertGreater(min(map(graph.penalty, states)), 1.2)
 
+    def test_schedule_distinguishes_neighbor_accent_and_distant_substitution(self):
+        for raw, text, cap in [('diqn', '电', 1.2), ('zeng', '正', 0.6), ('ce', '热', 2.4)]:
+            graph = V2InputGraph(raw)
+            graph.use_input_model(channel(), True, 0.58)
+            states = graph.complete(graph.advance(graph.initial(), text), 1)
+            best = min(states, key=graph.penalty)
+            self.assertEqual(best.scheduled_edits, cap)
+            self.assertGreater(best.cost, cap)
+
+    def test_disabled_model_keeps_the_v2_search_path(self):
+        row = {'keys': 'diqn'}
+        config = Config()
+        results = [decode(TokenModel({(): [(1, '电', -0.1)]}), row, config, input_model=model)
+                   for model in (None, channel())]
+        self.assertEqual(results[0]['candidates'], results[1]['candidates'])
+        self.assertEqual(results[0]['trace']['events'], results[1]['trace']['events'])
+        self.assertIsNone(results[1]['trace']['im_proposals'])
+
     def test_metrics_adjust_later_spans_after_insert_and_exclude_boundary_swap(self):
         reference = {'syllable_control': ['ming', 'tian', 'jian', 'dian'], 'noise_ops': [
             {'start': 3, 'end': 5, 'reference': 'gt', 'typed': 'tg'},
