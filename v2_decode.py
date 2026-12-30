@@ -25,8 +25,11 @@ class Config:
     max_steps: int = 256
     progress_schedule: bool = True
     input_tokens: int = 6
+    prune_infeasible: bool = False
 
     def __post_init__(self):
+        if type(self.prune_infeasible) is not bool:
+            raise ValueError('prune_infeasible must be boolean')
         for name in ('beam', 'top_k', 'max_calls', 'max_steps', 'input_tokens'):
             if type(getattr(self, name)) is not int or getattr(self, name) < 1:
                 raise ValueError(f'{name} must be a positive integer')
@@ -167,6 +170,9 @@ class Hypothesis:
 def enqueue(agenda, hypothesis, graph, config):
     groups = {}
     for state in hypothesis.states:
+        if config.prune_infeasible and not graph.can_complete(state):
+            graph.infeasible_pruned += 1
+            continue
         groups.setdefault(state.position, []).append(state)
     for position, states in groups.items():
         branch = Hypothesis(hypothesis.tokens, hypothesis.text, hypothesis.pending, hypothesis.lm_score,
@@ -228,6 +234,7 @@ def decode(post, row, config=None, lexicon=None, vocabulary=None):
     agenda = {0: {(): Hypothesis((), '', b'', 0.0, graph.initial(), 0.0)}}
     completed, events = {}, []
     steps, limited, bound_pruned = 0, False, 0
+    search_stop = 'agenda_exhausted'
     model.reserved = min(32, config.max_calls // 4)
     try:
         while agenda and steps < config.max_steps:
@@ -307,11 +314,16 @@ def decode(post, row, config=None, lexicon=None, vocabulary=None):
             for branch in following:
                 enqueue(agenda, branch, graph, config)
         limited = bool(agenda)
+        if limited:
+            search_stop = 'step_budget'
     except BudgetExceeded:
         limited = True
+        search_stop = 'forward_budget'
     model.reserved = 0
     candidates = sorted(completed.values(), key=lambda item: (-item['score'], item['text']))[:config.beam]
+    finalists_before_rescore = len(candidates)
     scored_candidates = []
+    rescore_budget_hit = False
     for candidate in candidates:
         try:
             tokens, lm_score, eos_score = model.score_text(candidate['text'])
@@ -320,6 +332,7 @@ def decode(post, row, config=None, lexicon=None, vocabulary=None):
             scored_candidates.append(candidate)
         except BudgetExceeded:
             limited = True
+            rescore_budget_hit = True
             break
     # All returned candidates use the same canonical scoring entry point.
     # Canonical lookahead candidates were already scored before budget exhaustion.
@@ -334,6 +347,9 @@ def decode(post, row, config=None, lexicon=None, vocabulary=None):
             'trace': {'model_generation_calls': 0, 'forward_calls': len(model.calls), 'forward': model.calls,
                       'steps': steps, 'limited': limited, 'events': events, 'token_paths': 'canonical_finalists',
                       'bound_pruned': bound_pruned, 'schedule': 'input_progress' if config.progress_schedule else 'raw_score',
+                      'search_stop': search_stop, 'infeasible_pruned': graph.infeasible_pruned,
+                      'completed_before_rescore': len(completed), 'finalists_before_rescore': finalists_before_rescore,
+                      'rescore_budget_hit': rescore_budget_hit,
                       'vocabulary_index': vocabulary is not None,
                       'vocabulary_sha256': vocabulary.fingerprint if vocabulary is not None else None,
                       'ms': round((perf_counter() - started) * 1000), 'config': config.__dict__}}

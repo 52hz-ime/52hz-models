@@ -58,6 +58,8 @@ def main():
     parser.add_argument('--input-weight', type=float, default=2)
     parser.add_argument('--copy-weight', type=float, default=1)
     parser.add_argument('--raw-schedule', action='store_true')
+    parser.add_argument('--prune-infeasible', action='store_true',
+                        help='experimental pruning using the final error allowance upper bound')
     parser.add_argument('--gguf', default='')
     mode = parser.add_mutually_exclusive_group()
     mode.add_argument('--coverage-only', action='store_true')
@@ -65,7 +67,8 @@ def main():
     args = parser.parse_args()
     config = Config(beam=args.beam, top_k=args.top_k, max_calls=args.max_calls,
                     input_weight=args.input_weight, copy_weight=args.copy_weight,
-                    progress_schedule=not args.raw_schedule, max_steps=args.max_steps, input_tokens=args.input_tokens)
+                    progress_schedule=not args.raw_schedule, max_steps=args.max_steps, input_tokens=args.input_tokens,
+                    prune_infeasible=args.prune_infeasible)
     inputs = read_rows(args.dataset / 'inputs.jsonl')
     annotations = {row['id']: row for row in read_rows(args.dataset / 'annotations.jsonl')}
     lexicon = ReadingLexicon.load(args.lexicon)

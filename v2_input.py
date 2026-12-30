@@ -2,10 +2,12 @@
 
 import re
 from dataclasses import replace
+from functools import cached_property
 
 from pinyin import CJK
 from structured_input import InputGraph
 from syllables import ACCENT, SYLLABLES, accent_partners
+from verify import FLOOR, SHARE
 
 
 class V2InputGraph(InputGraph):
@@ -33,12 +35,35 @@ class V2InputGraph(InputGraph):
                     and (any(char.isupper() for char in value) or not value.isascii())):
                 self.literal_evidence.update(range(start, start + len(value)))
         self.words = {}
+        self.infeasible_pruned = 0
         for start in range(len(compact)):
             if compact[start].isascii() and compact[start].isalpha():
                 end = start
                 while end < len(compact) and compact[end].isascii() and compact[end].isalnum():
                     end += 1
                 self.words[start] = [compact[start:stop] for stop in range(start + 1, end + 1)]
+
+    @cached_property
+    def maximum_suffix_chars(self):
+        maximum = [[0] * (self.max_errors + 1) for _ in range(len(self.keys) + 1)]
+        for start in range(len(self.keys) - 1, -1, -1):
+            endings = {(end, int(cost > 0)) for options in self.moves[start].values()
+                       for end, cost, _ in options}
+            for remaining_errors in range(self.max_errors + 1):
+                # Unconstrained copying overestimates forced literal tails and skipped
+                # keys. The bound therefore admits every supported continuation.
+                literal = int(bool(CJK.fullmatch(self.keys[start])))
+                maximum[start][remaining_errors] = max(
+                    [literal + maximum[start + 1][remaining_errors]]
+                    + [1 + maximum[end][remaining_errors - errors]
+                       for end, errors in endings if errors <= remaining_errors])
+        return maximum
+
+    def can_complete(self, state):
+        remaining_errors = self.max_errors - state.errors
+        emitted = sum(bool(CJK.fullmatch(edge['text'])) for edge in state.path)
+        maximum = emitted + self.maximum_suffix_chars[state.position][remaining_errors]
+        return state.errors <= max(FLOOR, int(SHARE * maximum + 0.5))
 
     def transition(self, state, end, text, reading, cost, operation, tail=''):
         # The base graph checks from the reading side. Also check the typed

@@ -3,7 +3,8 @@ import unittest
 from experiments.first_stage_search import key_variants
 from syllables import ACCENT, SYLLABLES, accent_partners
 from tests.test_structured import FakeModel
-from v2_decode import Config, ForwardModel, decode
+from v2_decode import Config, ForwardModel, Hypothesis, decode, enqueue
+from structured_input import Alignment
 from v2_input import V2InputGraph
 from v2_vocab import Vocabulary
 
@@ -90,6 +91,32 @@ class V2InputTests(unittest.TestCase):
         self.assertEqual(graph.literal_evidence, set(range(4, 9)))
         self.assertEqual(graph.groups[4], 'Codex')
 
+    def test_remaining_character_bound_rejects_only_impossible_error_counts(self):
+        graph = V2InputGraph('yigehenyoucaihuaderen，')
+        states = graph.advance(graph.initial(), '个人有才华的人')
+        over_budget = [state for state in states if state.position == len(graph.keys) - 1 and state.errors == 3]
+        self.assertTrue(over_budget)
+        self.assertTrue(all(not graph.can_complete(state) for state in over_budget))
+        for text in ('一个很有才华的人，', '个人有才华的人，'):
+            endings = graph.complete(graph.advance(graph.initial(), text), len(text) - 1)
+            self.assertEqual(bool(endings), text.startswith('一个'))
+        longer = V2InputGraph('mingtianwoqushanghaikanyigehenjiubujianlepengyou')
+        state = Alignment(position=0, errors=3)
+        self.assertTrue(longer.can_complete(state))
+
+    def test_queue_filters_a_prefix_that_cannot_pass_the_final_error_limit(self):
+        graph = V2InputGraph('nihao，')
+        state = Alignment(position=5, errors=3)
+        hypothesis = Hypothesis((1,), '你好', b'', -0.1, [state], 0)
+        agenda = {}
+        enqueue(agenda, hypothesis, graph, Config(prune_infeasible=True))
+        self.assertEqual(agenda, {})
+        self.assertEqual(graph.infeasible_pruned, 1)
+        unfiltered = V2InputGraph('nihao，')
+        enqueue(agenda, hypothesis, unfiltered, Config())
+        self.assertTrue(agenda)
+        self.assertNotIn('maximum_suffix_chars', unfiltered.__dict__)
+
     def test_partial_utf8_tokens_can_be_scored_from_the_raw_distribution(self):
         def post(path, payload):
             if path == '/apply-template':
@@ -158,6 +185,9 @@ class V2SearchTests(unittest.TestCase):
         result = decode(FakeModel({(): [(1, '明天', -0.1)]}), {'keys': 'mingtiankaihui'}, Config(max_calls=1))
         self.assertTrue(result['trace']['limited'])
         self.assertEqual(result['candidates'], [])
+        self.assertEqual(result['trace']['search_stop'], 'forward_budget')
+        self.assertEqual(result['trace']['completed_before_rescore'], 0)
+        self.assertFalse(result['trace']['rescore_budget_hit'])
 
     def test_a_required_digit_outside_top_k_can_complete_the_sentence(self):
         model = TokenModel({(): [(1, '请把', -0.3)], (1,): [(2, '我', -0.1), (3, '3', -20.0)]})
@@ -176,7 +206,7 @@ class V2SearchTests(unittest.TestCase):
         self.assertEqual(result['segments'][-1]['kind'], 'literal')
 
     def test_bad_budgets_and_empty_input_are_rejected(self):
-        for config in ({'beam': 0}, {'errors': -1}, {'input_weight': float('nan')}):
+        for config in ({'beam': 0}, {'errors': -1}, {'input_weight': float('nan')}, {'prune_infeasible': 1}):
             with self.subTest(config=config), self.assertRaises(ValueError):
                 Config(**config)
         with self.assertRaises(ValueError):
