@@ -169,6 +169,32 @@ class V2InputTests(unittest.TestCase):
 
 
 class V2SearchTests(unittest.TestCase):
+    def test_batched_scores_share_a_request_and_preserve_legacy_scoring_budget(self):
+        calls = []
+
+        def post(path, payload):
+            if path == '/apply-template':
+                return {'prompt': 'background'}
+            if path == '/tokenize':
+                return {'tokens': [0]}
+            calls.append(payload)
+            selected = payload.get('score_ids', [])
+            return {'raw_scores': True, 'score_cache_hit': bool(selected),
+                    'completion_probabilities': [{'id': 99, 'bytes': [], 'logprob': -1,
+                        'top_logprobs': [{'id': 0, 'bytes': [65], 'logprob': -0.1}],
+                        'selected_logprobs': [{'id': i, 'bytes': [65 + i], 'logprob': -i} for i in selected]}]}
+
+        model = ForwardModel(post, '', [], Config(raw_scores=True, max_calls=3))
+        model.token_bytes = [b'A', b'B', b'C']
+        result = model.token_scores((), [0, 1, 2])
+        self.assertEqual([r['logprob'] for r in result], [-0.1, -1, -2])
+        self.assertEqual(len(calls), 2)
+        self.assertEqual(calls[1]['score_ids'], [1, 2])
+        self.assertEqual(model.score_units, 3)
+        self.assertEqual(model.model_evaluations, 1)
+        self.assertEqual(model.token_scores((), [1, 2]), result[1:])
+        self.assertEqual(len(calls), 2)
+
     def test_targeted_scoring_preserves_unmasked_probability_and_requested_token_identity(self):
         def post(path, payload):
             if path == '/apply-template':

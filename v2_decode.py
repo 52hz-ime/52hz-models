@@ -26,10 +26,13 @@ class Config:
     progress_schedule: bool = True
     input_tokens: int = 6
     prune_infeasible: bool = False
+    raw_scores: bool = False
 
     def __post_init__(self):
         if type(self.prune_infeasible) is not bool:
             raise ValueError('prune_infeasible must be boolean')
+        if type(self.raw_scores) is not bool:
+            raise ValueError('raw_scores must be boolean')
         for name in ('beam', 'top_k', 'max_calls', 'max_steps', 'input_tokens'):
             if type(getattr(self, name)) is not int or getattr(self, name) < 1:
                 raise ValueError(f'{name} must be a positive integer')
@@ -49,6 +52,8 @@ class ForwardModel:
         self.post = post
         self.config = config
         self.calls = []
+        self.score_units = 0
+        self.model_evaluations = 0
         self.cache = {}
         self.reserved = 0
         self.selected_scores = {}
@@ -60,7 +65,7 @@ class ForwardModel:
         self.prompt = post('/tokenize', {'content': formatted['prompt'], 'add_special': True, 'parse_special': True})['tokens']
 
     def targeted_score(self, prefix, token_id):
-        if len(self.calls) >= self.config.max_calls - self.reserved:
+        if self.score_units >= self.config.max_calls - self.reserved:
             raise BudgetExceeded()
         if self.token_bytes is None:
             raise ValueError('token vocabulary is required for targeted scoring')
@@ -81,6 +86,8 @@ class ForwardModel:
             raise ValueError('backend did not expose the requested unmasked token probability')
         self.calls.append({'prefix': list(prefix), 'target_token': token_id,
                            'ms': round((perf_counter() - started) * 1000)})
+        self.score_units += 1
+        self.model_evaluations += 1
         self.selected_scores[prefix, token_id] = rows[0]
         return rows[0]
 
@@ -88,18 +95,28 @@ class ForwardModel:
         count = count or self.config.top_k
         if prefix in self.cache and self.cache[prefix][0] >= count:
             return self.cache[prefix][1]
-        if len(self.calls) >= self.config.max_calls - self.reserved:
+        if self.score_units >= self.config.max_calls - self.reserved:
             raise BudgetExceeded()
         started = perf_counter()
-        packet = self.post('/completion', {
+        payload = {
             'prompt': self.prompt + list(prefix), 'n_predict': 1, 'n_probs': count,
             'temperature': -1, 'post_sampling_probs': False, 'cache_prompt': True,
-            'samplers': [], 'repeat_penalty': 1.0, 'grammar': 'root ::= ""'})
+            'samplers': [], 'repeat_penalty': 1.0, 'grammar': 'root ::= ""'}
+        if self.config.raw_scores:
+            payload['raw_scores'] = True
+        packet = self.post('/completion', payload)
+        if self.config.raw_scores and packet.get('raw_scores') is not True:
+            raise ValueError('backend does not provide raw_scores')
         rows = packet.get('completion_probabilities', [])
         if (len(rows) != 1 or rows[0].get('bytes') or
                 not math.isfinite(rows[0].get('logprob', float('nan'))) or rows[0]['logprob'] > 0):
             raise ValueError('backend must return raw next-token probabilities and EOS')
-        self.calls.append({'prefix': list(prefix), 'top_k': count, 'ms': round((perf_counter() - started) * 1000)})
+        entry = {'prefix': list(prefix), 'top_k': count, 'ms': round((perf_counter() - started) * 1000)}
+        if self.config.raw_scores:
+            entry['cache_hit'] = packet['score_cache_hit']
+        self.calls.append(entry)
+        self.score_units += 1
+        self.model_evaluations += not packet.get('score_cache_hit', False)
         if cache:
             self.cache[prefix] = count, rows[0]
         return rows[0]
@@ -108,6 +125,36 @@ class ForwardModel:
         row = self.distribution(prefix)
         scores = {item['id']: item for item in row.get('top_logprobs', [])}
         missing = set(token_ids) - scores.keys()
+        if self.config.raw_scores:
+            requested = sorted(token_id for token_id in missing if (prefix, token_id) not in self.selected_scores)
+            if requested:
+                available = self.config.max_calls - self.reserved - self.score_units
+                if available <= 0:
+                    raise BudgetExceeded()
+                selected = requested[:available]
+                started = perf_counter()
+                packet = self.post('/completion', {
+                    'prompt': self.prompt + list(prefix), 'n_predict': 1, 'n_probs': 0,
+                    'raw_scores': True, 'score_ids': selected, 'cache_prompt': True,
+                    'temperature': -1, 'samplers': [], 'post_sampling_probs': False})
+                if packet.get('raw_scores') is not True:
+                    raise ValueError('backend does not provide raw_scores')
+                rows = packet['completion_probabilities'][0]['selected_logprobs']
+                if [item['id'] for item in rows] != selected:
+                    raise ValueError('backend returned different score_ids')
+                for item in rows:
+                    if (bytes(item['bytes']) != self.token_bytes[item['id']] or
+                            not math.isfinite(item['logprob']) or item['logprob'] > 0):
+                        raise ValueError('invalid requested token probability')
+                    self.selected_scores[prefix, item['id']] = item
+                self.score_units += len(selected)
+                self.model_evaluations += not packet['score_cache_hit']
+                self.calls.append({'prefix': list(prefix), 'target_tokens': selected,
+                                   'cache_hit': packet['score_cache_hit'],
+                                   'ms': round((perf_counter() - started) * 1000)})
+                if len(selected) < len(requested):
+                    raise BudgetExceeded()
+            return [scores.get(token_id) or self.selected_scores.get((prefix, token_id)) for token_id in token_ids]
         raw_ids = set()
         for token_id in sorted(missing):
             if (prefix, token_id) in self.selected_scores:
@@ -346,6 +393,8 @@ def decode(post, row, config=None, lexicon=None, vocabulary=None):
             candidate['segments'] = vocabulary.group_segments(candidate['segments'], candidate['tokens'])
     return {'segments': candidates[0]['segments'] if candidates else [], 'candidates': candidates,
             'trace': {'model_generation_calls': 0, 'forward_calls': len(model.calls), 'forward': model.calls,
+                      'score_units': model.score_units,
+                      'model_evaluations': model.model_evaluations,
                       'steps': steps, 'limited': limited, 'events': events, 'token_paths': 'canonical_finalists',
                       'bound_pruned': bound_pruned, 'schedule': 'input_progress' if config.progress_schedule else 'raw_score',
                       'search_stop': search_stop, 'infeasible_pruned': graph.infeasible_pruned,

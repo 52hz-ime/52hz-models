@@ -74,6 +74,8 @@ uv run python experiments/v2_probe.py runs/iter-07/open \
 
 当前为独立研究入口，HTTP 单步前向的整句延迟约为十几秒。设计和逐轮结果见 [iter-07](../52hz-docs/docs/iter-07-model-internal-decoding.md)。
 
+2026-12-30 的 iter-10 增加输入图增量代价、候选扩展缓存和服务端多 Token 概率缓存。使用配套后端时，在上述解码命令追加 --raw-scores。63 条已完成输入的回归中，候选文字、阶段一片段和任务通过情况逐条一致，可比解码中位从 18.07 秒降至 5.75 秒。构建及启动方式见 [后端补丁说明](backend/llama-cpp/README.md)，逐轮结果见 [iter-10](../52hz-docs/docs/iter-10-v2-performance-optimization.md)。
+
 ## 结构化解码原型
 
 使用已有 llama.cpp 服务运行整段带权搜索。实验入口为

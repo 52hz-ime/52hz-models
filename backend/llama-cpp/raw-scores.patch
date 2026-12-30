@@ -1,0 +1,165 @@
+diff --git i/tools/server/server-context.cpp w/tools/server/server-context.cpp
+index 89f884e65..3594501ac 100644
+--- i/tools/server/server-context.cpp
++++ w/tools/server/server-context.cpp
+@@ -1099,6 +1099,57 @@ private:
+
+     llama_context * ctx_tgt = nullptr;
+
++    std::map<llama_tokens, std::shared_ptr<std::vector<float>>> score_cache;
++    std::deque<llama_tokens> score_order;
++
++    void send_scores(const server_task & task, const std::vector<float> & scores, bool cached, double compute_ms) {
++        const int n_vocab = (int) scores.size();
++        std::vector<llama_token> order(n_vocab);
++        std::iota(order.begin(), order.end(), 0);
++        const int count = std::min(task.params.sampling.n_probs, n_vocab);
++        std::partial_sort(order.begin(), order.begin() + count, order.end(),
++            [&](llama_token a, llama_token b) { return scores[a] > scores[b] || (scores[a] == scores[b] && a < b); });
++        auto item = [&](llama_token id) {
++            const auto piece = common_token_to_piece(ctx_tgt, id, false);
++            return json {{"id", id}, {"bytes", completion_token_output::str_to_bytes(piece)}, {"logprob", scores[id]}};
++        };
++        json top = json::array();
++        for (int i = 0; i < count; ++i) { top.push_back(item(order[i])); }
++        json selected = json::array();
++        for (const auto id : task.params.score_ids) { selected.push_back(item(id)); }
++        const llama_token eos = llama_vocab_eos(vocab);
++        auto res = std::make_unique<server_task_result_scores>();
++        res->id = task.id;
++        res->index = task.index;
++        res->value = json {
++            {"completion_probabilities", json::array({json {{"id", eos}, {"bytes", json::array()},
++                {"logprob", scores[eos]}, {"top_logprobs", std::move(top)}, {"selected_logprobs", std::move(selected)}}})},
++            {"raw_scores", true}, {"score_cache_hit", cached}, {"score_compute_ms", compute_ms},
++            {"vocab_size", n_vocab}};
++        queue_results.send(std::move(res));
++    }
++
++    void compute_scores(server_slot & slot, int index) {
++        const auto started = ggml_time_us();
++        const float * logits = llama_get_logits_ith(ctx_tgt, index);
++        const int n_vocab = llama_vocab_n_tokens(vocab);
++        const float maximum = *std::max_element(logits, logits + n_vocab);
++        double sum = 0;
++        for (int i = 0; i < n_vocab; ++i) { sum += std::exp(double(logits[i]) - maximum); }
++        const double normalizer = maximum + std::log(sum);
++        auto scores = std::make_shared<std::vector<float>>(n_vocab);
++        for (int i = 0; i < n_vocab; ++i) { (*scores)[i] = float(logits[i] - normalizer); }
++        auto key = slot.task->tokens.get_text_tokens();
++        const size_t capacity = std::max<size_t>(1, std::min<size_t>(128, (128u << 20) / (n_vocab * sizeof(float))));
++        while (score_cache.size() >= capacity) {
++            score_cache.erase(score_order.front());
++            score_order.pop_front();
++        }
++        score_cache[key] = scores;
++        score_order.push_back(std::move(key));
++        send_scores(*slot.task, *scores, false, (ggml_time_us() - started) / 1000.0);
++    }
++
+     server_batch batch;
+
+     llama_model   * model_dft = nullptr;
+@@ -1154,6 +1205,8 @@ private:
+     int64_t t_last_load_progress_ms = 0;
+
+     void destroy() {
++        score_cache.clear();
++        score_order.clear();
+         spec.reset();
+         spec_init.reset();
+
+@@ -2971,6 +3024,15 @@ private:
+                         }
+                     }
+
++                    if (task.params.raw_scores) {
++                        const auto key = task.tokens.get_text_tokens();
++                        const auto cached = score_cache.find(key);
++                        if (cached != score_cache.end()) {
++                            send_scores(task, *cached->second, true, 0.0);
++                            break;
++                        }
++                    }
++
+                     const int id_task = task.id;
+
+                     const auto plan = slot_sched.select(get_slot_infos(), task, get_task_lora(task));
+@@ -3350,6 +3412,8 @@ private:
+                 } break;
+             case SERVER_TASK_TYPE_SET_LORA:
+                 {
++                    score_cache.clear();
++                    score_order.clear();
+                     auto new_loras = construct_lora_list(task.set_lora);
+                     // logging
+                     for (size_t i = 0; i < new_loras.size(); ++i) {
+@@ -4800,6 +4864,13 @@ private:
+                     return;
+                 }
+
++                if (slot.task->params.raw_scores) {
++                    compute_scores(slot, slot.i_batch - off);
++                    slot.release();
++                    slot.i_batch = -1;
++                    return;
++                }
++
+                 GGML_ASSERT(slot.task->need_sampling());
+
+                 // prompt evaluated for next-token prediction
+@@ -5330,6 +5401,27 @@ std::unique_ptr<server_res_generator> server_routes::handle_completions_impl(
+                     meta->logit_bias_eog,
+                     data);
+
++            if (json_value(data, "raw_scores", false)) {
++                if (res_type != TASK_RESPONSE_TYPE_NONE || task.tokens.has_mtmd || task.tokens.empty() ||
++                        task.tokens.size() >= (size_t) meta->slot_n_ctx ||
++                        task.params.stream || task.params.n_predict != 1 || task.params.n_cmpl != 1 ||
++                        !task.params.lora.empty() || !params.lora_adapters.empty() ||
++                        task.params.sampling.n_probs < 0 || task.params.sampling.n_probs > 16384) {
++                    throw std::runtime_error("raw_scores requires a single text-only native request, n_predict=1, n_probs<=16384, and no adapters");
++                }
++                const int n_vocab = llama_vocab_n_tokens(ctx_server.vocab);
++                const auto ids = data.value("score_ids", json::array());
++                if (!ids.is_array() || ids.size() > 4096) { throw std::runtime_error("score_ids must contain at most 4096 token IDs"); }
++                for (const auto & value : ids) {
++                    if (!value.is_number_integer() || value.get<int64_t>() < 0 || value.get<int64_t>() >= n_vocab) {
++                        throw std::runtime_error("score_ids contains an invalid token ID");
++                    }
++                    task.params.score_ids.push_back(value.get<llama_token>());
++                }
++                task.params.raw_scores = true;
++                task.params.sampling.backend_sampling = false;
++            }
++
+             task.apply_chat_session(chat_session);
+
+             task.id_slot = json_value(data, "id_slot", -1);
+diff --git i/tools/server/server-task.h w/tools/server/server-task.h
+index 234cd36e1..f1a29fca2 100644
+--- i/tools/server/server-task.h
++++ w/tools/server/server-task.h
+@@ -99,6 +99,9 @@ struct task_params {
+     std::vector<std::string> antiprompt;
+     std::vector<std::string> response_fields;
+
++    bool raw_scores = false;
++    std::vector<llama_token> score_ids;
++
+     bool timings_per_token   = false;
+     bool post_sampling_probs = false;
+
+@@ -484,6 +487,12 @@ struct server_task_result_cmpl_final : server_task_result {
+     json to_json_anthropic_stream();
+ };
+
++struct server_task_result_scores : server_task_result_cmpl_final {
++    json value;
++    json to_json() override { return value; }
++    void update(task_result_state &) override {}
++};
++
+ struct server_task_result_cmpl_partial : server_task_result {
+     common_chat_input content;
+     llama_tokens      tokens;
