@@ -132,6 +132,23 @@ class V2InputTests(unittest.TestCase):
         self.assertTrue(agenda)
         self.assertNotIn('maximum_suffix_chars', unfiltered.__dict__)
 
+    def test_expansion_cache_preserves_paths_through_reading_rescore(self):
+        graph = V2InputGraph('women mingtian')
+        states = graph.initial()
+        expected = graph.advance(states, '我们明天')
+        graph.begin_expansion()
+        first = graph.advance(states, '我们明天')
+        second = graph.advance(states, '我们明天')
+        self.assertEqual(first, expected)
+        self.assertIs(first, second)
+        before = [dict(edge) for edge in first[0].path]
+        graph.rescore_readings(first, '我们明天')
+        self.assertEqual(list(first[0].path), before)
+        graph.begin_expansion()
+        self.assertEqual(graph.advance_cache, {})
+        self.assertEqual(graph.closure_cache, {})
+        self.assertEqual(graph.advance(states, '我们明天'), expected)
+
     def test_partial_utf8_tokens_can_be_scored_from_the_raw_distribution(self):
         def post(path, payload):
             if path == '/apply-template':

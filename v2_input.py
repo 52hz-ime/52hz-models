@@ -52,12 +52,49 @@ class V2InputGraph(InputGraph):
             self.literal_counts.append(self.literal_counts[-1] + (index in self.literal_evidence))
         self.words = {}
         self.infeasible_pruned = 0
+        self.advance_cache = None
+        self.closure_cache = None
         for start in range(len(compact)):
             if compact[start].isascii() and compact[start].isalpha():
                 end = start
                 while end < len(compact) and compact[end].isascii() and compact[end].isalnum():
                     end += 1
                 self.words[start] = [compact[start:stop] for stop in range(start + 1, end + 1)]
+
+    def begin_expansion(self):
+        # A retained tuple keeps the input states alive while identity keys are used.
+        # Caches are released at the next model-prefix expansion.
+        self.advance_cache = {}
+        self.closure_cache = {}
+
+    def closure(self, states):
+        if self.closure_cache is None:
+            return super().closure(states)
+        key = tuple(map(id, states))
+        cached = self.closure_cache.get(key)
+        if cached is not None:
+            return cached[1]
+        result = super().closure(states)
+        if len(self.closure_cache) < 4096:
+            self.closure_cache[key] = tuple(states), result
+        return result
+
+    def advance(self, states, text):
+        if self.advance_cache is None:
+            return super().advance(states, text)
+        for char in text:
+            key = tuple(map(id, states)), char
+            cached = self.advance_cache.get(key)
+            if cached is None:
+                result = super().advance(states, char)
+                if len(self.advance_cache) < 4096:
+                    self.advance_cache[key] = tuple(states), result
+                states = result
+            else:
+                states = cached[1]
+            if not states:
+                break
+        return states
 
     def initial(self):
         return [V2Alignment(progress=(0,) * len(self.locks))]

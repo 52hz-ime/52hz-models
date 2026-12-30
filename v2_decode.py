@@ -238,6 +238,7 @@ def decode(post, row, config=None, lexicon=None, vocabulary=None):
     model.reserved = min(32, config.max_calls // 4)
     try:
         while agenda and steps < config.max_steps:
+            graph.begin_expansion()
             hypothesis = pop_best(agenda, graph, config)
             steps += 1
             # Reading priors can improve after a phrase suffix. Other penalties are monotone.
