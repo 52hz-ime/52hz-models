@@ -11,6 +11,7 @@ from pathlib import Path
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT))
 
+from experiments.first_stage_eval import summarize
 from experiments.first_stage_probe import read_rows
 from experiments.second_stage import InvalidRepresentation, matches_parts, parts_of
 
@@ -18,14 +19,14 @@ from experiments.second_stage import InvalidRepresentation, matches_parts, parts
 def correction_spans(reference):
     """Map one within-syllable edit to its observed span, accounting for earlier edits."""
     edits = reference['noise_ops']
-    start = shift = 0
+    start = 0
     for reading in reference['syllable_control']:
         end = start + len(reading)
         local = [op for op in edits if start <= op['start'] and op['end'] <= end]
+        shift = sum(len(op['typed']) - len(op['reference']) for op in edits if op['end'] <= start)
         delta = sum(len(op['typed']) - len(op['reference']) for op in local)
         if len(local) == 1 and end + delta > start:
             yield start + shift, end + shift + delta, reading
-        shift += delta
         start = end
 
 
@@ -38,7 +39,6 @@ def reachable(candidate, text):
 
 def measure(rows, annotations):
     metrics = Counter()
-    scores = []
     for row in rows:
         annotation = annotations[row['id']]
         target = annotation['expected']['text']
@@ -51,7 +51,6 @@ def measure(rows, annotations):
         metrics['converted'] += row['conversion_passed']
         metrics['empty'] += not candidates
         metrics['generation_calls'] += row['trace']['model_generation_calls']
-        scores.append(evaluation['independent_score'])
         if 'reference_readings' not in annotation:
             continue
         ref = annotation['reference_readings'][0]
@@ -70,7 +69,8 @@ def measure(rows, annotations):
                 proposed = [(stop, value) for _, stop, value in proposals[start]]
                 metrics['proposal_top1'] += (end, reading) in proposed[:1]
                 metrics['proposal_top3'] += (end, reading) in proposed[:3]
-    return dict(metrics, independent_score=statistics.mean(scores) if None not in scores else None,
+    stage_one = summarize(rows)[rows[0]['mode']]
+    return dict(metrics, independent_score=stage_one['independent_score'],
                 median_ms=statistics.median(row['trace']['ms'] for row in rows),
                 median_forward_calls=statistics.median(row['trace']['forward_calls'] for row in rows))
 

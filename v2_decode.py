@@ -288,9 +288,11 @@ def priority(item, graph, config):
         return item.score, position
     cost = min(map(graph.penalty, item.states))
     if config.im_recall and config.im_scale:
-        # Compare prefixes including edits that the shorter path still has ahead.
-        # The heuristic never enters pruning bounds or the final channel score.
-        cost += graph.remaining_edits[position]
+        # Limit how far a single rare edit can delay an otherwise fluent prefix.
+        # Full channel costs still apply to Beam selection and final ranking.
+        cost = min(graph.penalty(state) - state.cost + min(state.cost, 1.2 * state.errors)
+                   for state in item.states)
+        cost += 0.3 * graph.remaining_edits[position]
     value = item.lm_score / max(1, position) - config.schedule_cost_weight * config.input_weight * cost
     return value, position
 
@@ -355,7 +357,9 @@ def decode(post, row, config=None, lexicon=None, vocabulary=None, input_model=No
                 graph.penalty(state) - state.reading_cost for state in hypothesis.states)
             threshold = max((item['score'] for item in completed.values() if not item.get('canonical')),
                             default=-math.inf)
-            if upper_bound < threshold:
+            # A different canonical tokenization can improve a completed path's score.
+            at_end = config.im_scale and any(state.position == len(graph.keys) for state in hypothesis.states)
+            if upper_bound < threshold and not at_end:
                 bound_pruned += 1
                 continue
             row_scores = model.distribution(hypothesis.tokens)

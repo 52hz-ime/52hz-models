@@ -1,5 +1,6 @@
 import unittest
 
+from experiments.v3_metrics import correction_spans, reachable
 from input_model import InputModel
 from tests.test_v2_decode import TokenModel
 from v2_decode import Config, Hypothesis, decode, priority
@@ -64,3 +65,23 @@ class InputModelTests(unittest.TestCase):
         self.assertLess(with_suffix, without_suffix)
         self.assertEqual(graph.remaining_edits[-1], 0)
         self.assertEqual(graph.penalty(states[0]), 0)
+
+    def test_rare_edit_has_bounded_scheduling_cost_but_full_channel_penalty(self):
+        graph = V2InputGraph('shwi')
+        graph.use_input_model(channel(), True, 0.6)
+        states = graph.complete(graph.advance(graph.initial(), '谁'), 1)
+        prefix = Hypothesis((1,), '谁', b'', -2.0, states, -2.0)
+        value, position = priority(prefix, graph, Config(im_recall=True, im_scale=0.6))
+        self.assertEqual(position, 4)
+        self.assertAlmostEqual(value, -2 / 4 - 0.25 * 2 * 1.2)
+        self.assertGreater(min(map(graph.penalty, states)), 1.2)
+
+    def test_metrics_adjust_later_spans_after_insert_and_exclude_boundary_swap(self):
+        reference = {'syllable_control': ['ming', 'tian', 'jian', 'dian'], 'noise_ops': [
+            {'start': 3, 'end': 5, 'reference': 'gt', 'typed': 'tg'},
+            {'start': 8, 'end': 9, 'reference': 'j', 'typed': 'jj'},
+            {'start': 14, 'end': 15, 'reference': 'a', 'typed': 'q'}]}
+        self.assertEqual(list(correction_spans(reference)), [(8, 13, 'jian'), (13, 17, 'dian')])
+        candidate = {'segments': [{'kind': 'pinyin', 'value': 'dianshitai'}]}
+        self.assertTrue(reachable(candidate, '电视台'))
+        self.assertFalse(reachable(candidate, '电视机'))
