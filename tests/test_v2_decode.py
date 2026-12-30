@@ -58,6 +58,21 @@ class V2InputTests(unittest.TestCase):
             graph = V2InputGraph(keys)
             self.assertTrue(graph.complete(graph.advance(graph.initial(), text), len(text)), (keys, text))
 
+    def test_incremental_costs_equal_full_path_recomputation_after_reading_updates(self):
+        for keys, text in [('woxisng changshiyixia，viterbi', '我想尝试一下，viterbi'),
+                           ('yinyuehui jie shu', '音乐会结束'),
+                           ('shishi Zylunex 🧑🏽‍💻', '试试Zylunex🧑🏽‍💻'),
+                           ('souduo', '搜索')]:
+            graph = V2InputGraph(keys)
+            states = graph.initial()
+            for index, char in enumerate(text, 1):
+                states = graph.rescore_readings(graph.advance(states, char), text[:index])
+                self.assertTrue(states, (keys, index))
+                for state in states:
+                    plain = Alignment(state.position, state.errors, state.cost, state.literal_tail,
+                                      state.progress, state.path, state.reading_cost)
+                    self.assertEqual(graph.penalty(state), graph.penalty(plain))
+
     def test_flat_initial_uses_the_same_accent_cost_as_vocabulary_retrieval(self):
         for keys, text, reading in [('zeng', '正', 'zheng'), ('can', '产', 'chan'), ('si', '是', 'shi'),
                                     ('tin', '天', 'tian')]:

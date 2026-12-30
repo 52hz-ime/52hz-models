@@ -1,13 +1,23 @@
 """Position-preserving, open-vocabulary input alignment for V2 search."""
 
 import re
-from dataclasses import replace
+from dataclasses import dataclass
 from functools import cached_property
 
 from pinyin import CJK
-from structured_input import InputGraph
+from structured_input import Alignment, InputGraph
 from syllables import ACCENT, SYLLABLES, accent_partners
 from verify import FLOOR, SHARE
+
+
+@dataclass(frozen=True)
+class V2Alignment(Alignment):
+    copy_cost: float = 0.0
+    boundary_cost: float = 0.0
+    type_cost: float = 0.0
+    copying: bool = False
+    literal_spans: tuple = ()
+    syllables: int = 0
 
 
 class V2InputGraph(InputGraph):
@@ -20,6 +30,9 @@ class V2InputGraph(InputGraph):
         self.boundary_weight = boundary_weight
         self.boundaries = {index for index in range(1, len(self.positions))
                            if self.positions[index] > self.positions[index - 1] + 1}
+        self.boundary_counts = [0]
+        for index in range(len(compact)):
+            self.boundary_counts.append(self.boundary_counts[-1] + (index in self.boundaries))
         # A user-separated alphabetic group with case or foreign-letter evidence has a
         # strong literal interpretation. Alternatives remain available at finite cost.
         self.literal_evidence = set()
@@ -34,6 +47,9 @@ class V2InputGraph(InputGraph):
             if (value.isalpha() and not any(CJK.fullmatch(char) for char in value)
                     and (any(char.isupper() for char in value) or not value.isascii())):
                 self.literal_evidence.update(range(start, start + len(value)))
+        self.literal_counts = [0]
+        for index in range(len(compact)):
+            self.literal_counts.append(self.literal_counts[-1] + (index in self.literal_evidence))
         self.words = {}
         self.infeasible_pruned = 0
         for start in range(len(compact)):
@@ -42,6 +58,9 @@ class V2InputGraph(InputGraph):
                 while end < len(compact) and compact[end].isascii() and compact[end].isalnum():
                     end += 1
                 self.words[start] = [compact[start:stop] for stop in range(start + 1, end + 1)]
+
+    def initial(self):
+        return [V2Alignment(progress=(0,) * len(self.locks))]
 
     @cached_property
     def maximum_suffix_chars(self):
@@ -61,7 +80,8 @@ class V2InputGraph(InputGraph):
 
     def can_complete(self, state):
         remaining_errors = self.max_errors - state.errors
-        emitted = sum(bool(CJK.fullmatch(edge['text'])) for edge in state.path)
+        emitted = state.syllables if isinstance(state, V2Alignment) else sum(
+            bool(CJK.fullmatch(edge['text'])) for edge in state.path)
         maximum = emitted + self.maximum_suffix_chars[state.position][remaining_errors]
         return state.errors <= max(FLOOR, int(SHARE * maximum + 0.5))
 
@@ -72,18 +92,31 @@ class V2InputGraph(InputGraph):
             typed = self.keys[state.position:end]
             if typed in SYLLABLES and reading in accent_partners(typed):
                 operation, cost = 'accent', ACCENT
-        following = super().transition(state, end, text, reading, cost, operation, tail)
-        if following is None:
+        errors = state.errors + (cost > 0)
+        if errors > self.max_errors:
             return None
-        crossed = sum(state.position < boundary < end for boundary in self.boundaries)
+        crossed = self.boundary_counts[end] - self.boundary_counts[state.position + 1]
         type_cost = 0.0
         if operation != 'literal':
-            type_cost = 4.0 * sum(index in self.literal_evidence for index in range(state.position, end))
-        edges = list(following.path)
-        edges[-1] = {**edges[-1], 'boundary_cost': crossed * self.boundary_weight, 'type_cost': type_cost}
-        return replace(following, path=tuple(edges))
+            type_cost = 4.0 * (self.literal_counts[end] - self.literal_counts[state.position])
+        edge = {'start': state.position, 'end': end, 'text': text, 'reading': reading,
+                'operation': operation, 'cost': cost,
+                'boundary_cost': crossed * self.boundary_weight, 'type_cost': type_cost}
+        copying = operation == 'literal' and len(text) == 1 and 'a' <= text <= 'z'
+        copy_cost = state.copy_cost
+        if copying:
+            copy_cost += self.copy_weight * (0.1 if state.copying else 1.5)
+        literal_spans = state.literal_spans
+        if operation == 'literal':
+            literal_spans += ((state.position, end),)
+        return V2Alignment(end, errors, state.cost + cost, tail, state.progress, state.path + (edge,), 0.0,
+                           copy_cost, state.boundary_cost + edge['boundary_cost'],
+                           state.type_cost + type_cost, copying, literal_spans,
+                           state.syllables + bool(CJK.fullmatch(text)))
 
     def penalty(self, state):
+        if isinstance(state, V2Alignment):
+            return state.cost + state.reading_cost + state.copy_cost + state.boundary_cost + state.type_cost
         copy_cost, in_word = 0.0, False
         for edge in state.path:
             copying = edge['operation'] == 'literal' and re.fullmatch('[a-z]', edge['text']) is not None
@@ -99,8 +132,9 @@ class V2InputGraph(InputGraph):
         for state in states:
             if state is None:
                 continue
-            key = (state.position, state.errors, state.literal_tail, state.progress,
-                   tuple((edge['start'], edge['end']) for edge in state.path if edge['operation'] == 'literal'))
+            spans = state.literal_spans if isinstance(state, V2Alignment) else tuple(
+                (edge['start'], edge['end']) for edge in state.path if edge['operation'] == 'literal')
+            key = state.position, state.errors, state.literal_tail, state.progress, spans
             if key not in best or self.penalty(state) < self.penalty(best[key]):
                 best[key] = state
         return list(best.values())
