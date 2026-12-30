@@ -53,6 +53,15 @@ class V2VocabularyTests(unittest.TestCase):
         self.assertIn((0, 'v'), options)
         self.assertIn((2, 'vit'), options)
 
+    def test_heteronym_and_corrected_word_candidates_survive_exact_short_matches(self):
+        vocab = Vocabulary(['谁'.encode(), '是'.encode(), '时'.encode(),
+                            '地'.encode(), '第'.encode(), '的'.encode(), '大'.encode(),
+                            '电'.encode(), '电视'.encode(), '电视台'.encode()])
+        graph = V2InputGraph('shwide')
+        self.assertIn((0, '谁'), vocab.candidates(graph, graph.initial(), 6))
+        graph = V2InputGraph('diqnshitaijiande')
+        self.assertIn((9, '电视台'), vocab.candidates(graph, graph.initial(), 6))
+
     def test_input_expansion_requests_only_symbols_present_at_current_positions(self):
         vocab = Vocabulary([b'3', b'.', '，'.encode(), b'7', '请把'.encode()])
         graph = V2InputGraph('qingba3.14，')

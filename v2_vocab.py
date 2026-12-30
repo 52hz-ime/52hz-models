@@ -6,7 +6,7 @@ import struct
 from collections import defaultdict
 from pathlib import Path
 
-from pinyin import CJK, to_keys
+from pinyin import CJK, to_keys, units_of
 from experiments.first_stage_search import key_variants
 from experiments.second_stage import InvalidRepresentation, pinyin_moves
 
@@ -110,6 +110,10 @@ class Vocabulary:
                 continue
             if text and all(CJK.fullmatch(char) for char in text):
                 self.by_keys[to_keys(text)].append((text, token_id))
+                if len(text) == 1:
+                    for reading in units_of(text)[0][1]:
+                        if reading != to_keys(text):
+                            self.by_keys[reading].append((text, token_id))
             elif text and text.isascii() and text.isalpha():
                 self.words[text[:1]].add((text, token_id))
             elif len(text) == 1 and text.isprintable() and not text.isalpha():
@@ -137,7 +141,13 @@ class Vocabulary:
         by_end = defaultdict(list)
         for (end, token_id), rank in found.items():
             by_end[end].append((rank, token_id))
-        retained = [(rank, token_id) for values in by_end.values() for rank, token_id in sorted(values)[:2]]
+        retained = []
+        for values in by_end.values():
+            levels = defaultdict(list)
+            for rank, token_id in values:
+                levels[rank[0]].append((rank, token_id))
+            for candidates in levels.values():
+                retained.extend(sorted(candidates)[:2])
         self.input_cache[cache_key] = retained
         return retained
 
@@ -149,7 +159,7 @@ class Vocabulary:
             if start >= len(graph.keys):
                 continue
             for rank, token_id in self.at_position(graph, start):
-                adjusted = (rank[0] + graph.penalty(state), rank[1], rank[2])
+                adjusted = (rank[0] + graph.penalty(state), rank[1], rank[2], rank[0])
                 if token_id not in found or adjusted < found[token_id]:
                     found[token_id] = adjusted
             for text, token_id in self.words.get(graph.keys[start], ()):
@@ -161,7 +171,23 @@ class Vocabulary:
         # Word length diversity prevents a common short reading from hiding a longer exact token.
         exact = [(token_id, rank) for token_id, rank in ordered if rank[0] == ordered[0][1][0]] if ordered else []
         longest = sorted(exact, key=lambda item: (-len(item[1][2]), item[1]))[:2]
-        selected = dict(longest + ordered[:max(0, limit - 2)])
+        # Give corrected longer spans and edit levels their own retrieval slots.
+        # Exact short syllables must not consume every input-driven candidate.
+        correction_groups = defaultdict(list)
+        for token_id, rank in ordered:
+            if rank[3] > 0:
+                correction_groups[rank[3]].append((token_id, rank))
+        corrections = []
+        for cost, values in sorted(correction_groups.items()):
+            corrections.extend(sorted(values, key=lambda item: (-len(item[1][2]), item[1]))[:1])
+        selected = dict(longest[:1])
+        for token_id, rank in corrections:
+            if len(selected) < max(1, limit - 2):
+                selected[token_id] = rank
+        for token_id, rank in ordered:
+            if len(selected) >= limit:
+                break
+            selected[token_id] = rank
         ordered_literals = sorted(literals.items(), key=lambda item: item[1])
         shortest = sorted(ordered_literals, key=lambda item: (item[1][0], len(item[1][2]), item[1]))[:1]
         for token_id, rank in ordered_literals[:2] + shortest:
