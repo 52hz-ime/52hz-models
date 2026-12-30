@@ -27,7 +27,7 @@ class Config:
     input_tokens: int = 6
     prune_infeasible: bool = False
     raw_scores: bool = False
-    schedule_cost_weight: float = 0.5
+    schedule_cost_weight: float = 0.25
     lookahead_fraction: float = 0.25
 
     def __post_init__(self):

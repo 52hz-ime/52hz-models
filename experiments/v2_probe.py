@@ -57,7 +57,7 @@ def main():
     parser.add_argument('--input-tokens', type=int, default=6)
     parser.add_argument('--input-weight', type=float, default=2)
     parser.add_argument('--copy-weight', type=float, default=1)
-    parser.add_argument('--schedule-cost-weight', type=float, default=0.5)
+    parser.add_argument('--schedule-cost-weight', type=float, default=0.25)
     parser.add_argument('--lookahead-fraction', type=float, default=0.25)
     parser.add_argument('--raw-schedule', action='store_true')
     parser.add_argument('--raw-scores', action='store_true', help='use the patched cached multi-token probability backend')

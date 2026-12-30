@@ -180,6 +180,7 @@ class Vocabulary:
         corrections = []
         for cost, values in sorted(correction_groups.items()):
             corrections.extend(sorted(values, key=lambda item: (-len(item[1][2]), item[1]))[:1])
+        corrections.sort(key=lambda item: (len(item[1][2]) < 2, item[1][0], -len(item[1][2]), item[1]))
         selected = dict(longest[:1])
         for token_id, rank in corrections:
             if len(selected) < max(1, limit - 2):
