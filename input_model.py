@@ -64,6 +64,7 @@ class InputModel:
         """Rank alternative first syllables using the best segmentation of the remaining keys."""
         length = len(graph.keys)
         suffix = [0.0] * (length + 1)
+        remaining_edits = [0.0] * (length + 1)
         proposals = [[] for _ in graph.keys]
         for start in reversed(range(length)):
             ranked = []
@@ -73,13 +74,18 @@ class InputModel:
                     cost = self.edit_cost(reading, typed, operation)
                     crossed = graph.boundary_counts[end] - graph.boundary_counts[start + 1]
                     score = cost + 0.65 * self.surprise[reading] + crossed * graph.boundary_weight + suffix[end]
-                    ranked.append((score, end, reading))
+                    ranked.append((score, end, reading, cost))
             # An unknown or non-pinyin run can continue through a literal fallback.
             suffix[start] = suffix[start + 1] + (7.0 if ranked else 0.0)
+            remaining_edits[start] = remaining_edits[start + 1]
             if ranked:
-                proposals[start] = sorted(ranked)[:3]
-                suffix[start] = min(suffix[start], proposals[start][0][0])
-        return proposals
+                top = sorted(ranked)[:3]
+                proposals[start] = [(score, end, reading) for score, end, reading, _ in top]
+                score, end, _, cost = top[0]
+                if score < suffix[start]:
+                    suffix[start] = score
+                    remaining_edits[start] = cost + remaining_edits[end]
+        return proposals, remaining_edits
 
 
 def proposed_tokens(graph, states, by_keys):

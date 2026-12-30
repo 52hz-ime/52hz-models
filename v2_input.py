@@ -81,7 +81,8 @@ class V2InputGraph(InputGraph):
         if scale:
             self.skip_cost = scale * model.skip_cost
         if recall:
-            self.proposals = model.proposals(self)
+            self.proposals, remaining = model.proposals(self)
+            self.remaining_edits = [cost * scale for cost in remaining]
 
     def closure(self, states):
         if self.closure_cache is None:

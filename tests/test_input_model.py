@@ -2,7 +2,7 @@ import unittest
 
 from input_model import InputModel
 from tests.test_v2_decode import TokenModel
-from v2_decode import Config, decode
+from v2_decode import Config, Hypothesis, decode, priority
 from v2_input import V2InputGraph
 from v2_vocab import Vocabulary
 
@@ -53,3 +53,14 @@ class InputModelTests(unittest.TestCase):
         self.assertAlmostEqual(best['score'], best['lm_score'] + best['eos_score']
                                - 0.8 * model.edit_cost('dian', 'diqn', 'neighbor'))
         self.assertEqual(result['trace']['model_generation_calls'], 0)
+
+    def test_future_edits_change_only_scheduling(self):
+        graph = V2InputGraph('dian diqn')
+        graph.use_input_model(channel(), True, 0.4)
+        states = [s for s in graph.advance(graph.initial(), '电') if s.position == 4 and not s.errors]
+        prefix = Hypothesis((1,), '电', b'', -2.0, states, -2.0)
+        with_suffix = priority(prefix, graph, Config(im_recall=True, im_scale=0.4))
+        without_suffix = priority(prefix, graph, Config(im_scale=0.4))
+        self.assertLess(with_suffix, without_suffix)
+        self.assertEqual(graph.remaining_edits[-1], 0)
+        self.assertEqual(graph.penalty(states[0]), 0)

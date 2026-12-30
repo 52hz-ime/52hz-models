@@ -120,10 +120,7 @@ class Observer:
                     copy_weight=graph.copy_weight, boundary_weight=graph.boundary_weight)
 
             def priority(item):
-                position = max(state.position for state in item.states)
-                value = (item.lm_score / max(1, position)
-                         - config.schedule_cost_weight * config.input_weight * min(map(graph.penalty, item.states)))
-                return (value if config.progress_schedule else item.score), position
+                return search.priority(item, graph, config)
 
             ordered = sorted((item for bucket in agenda.values() for item in bucket.values()),
                              key=priority, reverse=True)

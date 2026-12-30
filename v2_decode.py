@@ -282,14 +282,22 @@ def enqueue(agenda, hypothesis, graph, config):
         agenda[bucket_key] = retained
 
 
+def priority(item, graph, config):
+    position = max(state.position for state in item.states)
+    if not config.progress_schedule:
+        return item.score, position
+    cost = min(map(graph.penalty, item.states))
+    if config.im_recall and config.im_scale:
+        # Compare prefixes including edits that the shorter path still has ahead.
+        # The heuristic never enters pruning bounds or the final channel score.
+        cost += graph.remaining_edits[position]
+    value = item.lm_score / max(1, position) - config.schedule_cost_weight * config.input_weight * cost
+    return value, position
+
+
 def pop_best(agenda, graph, config):
-    def priority(item):
-        position = max(state.position for state in item.states)
-        value = (item.lm_score / max(1, position)
-                 - config.schedule_cost_weight * config.input_weight * min(map(graph.penalty, item.states))) if config.progress_schedule else item.score
-        return value, position
     best = max((item for bucket in agenda.values() for item in bucket.values()),
-               key=priority)
+               key=lambda item: priority(item, graph, config))
     states = []
     for position, bucket in list(agenda.items()):
         found = bucket.pop(best.tokens, None)
