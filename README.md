@@ -76,6 +76,34 @@ uv run python experiments/v2_probe.py runs/iter-07/open \
 
 2026-12-30 的 iter-10 增加输入图增量代价、候选扩展缓存和服务端多 Token 概率缓存。使用配套后端时，在上述解码命令追加 --raw-scores。63 条已完成输入的回归中，候选文字、阶段一片段和任务通过情况逐条一致，可比解码中位从 18.07 秒降至 5.75 秒。构建及启动方式见 [后端补丁说明](backend/llama-cpp/README.md)，逐轮结果见 [iter-10](../52hz-docs/docs/iter-10-v2-performance-optimization.md)。
 
+## Structure V3 按键模型实验
+
+V3 复用阶段一实验入口。训练用例生成和排除规则由同一 workspace 的 52hz-eval 提供。先在 52hz-eval 根目录运行以下命令，输出文件名需为新路径。
+
+~~~bash
+BENCH=/data/52hz-eval/build/benchmark
+uv run python -m tools.train_input_model "$BENCH/iteration-003/cases.jsonl" \
+  --exclude "$BENCH/v2-test-1000/annotations.jsonl" \
+    ../52hz-models/tests/fixtures/first_stage_v1/annotations.jsonl \
+    ../52hz-models/tests/fixtures/v2_open/annotations.jsonl \
+  --output ../52hz-models/runs/im-v1.json
+~~~
+
+回到 52hz-models 根目录，使用上文的缓存概率后端。以下命令只复测两条按键错误样例。
+
+~~~bash
+DATASET=/data/52hz-eval/build/benchmark/v2-test-1000
+uv run python experiments/v2_probe.py runs/v3-example \
+  --dataset "$DATASET" --lexicon "$DATASET/lexicon.jsonl" \
+  --gguf ~/.cache/52hz/models/Qwen3.8-27B-UD-Q4_K_M.gguf \
+  --input-model runs/im-v1.json --im-recall --im-scale 0.58 --input-tokens 3 \
+  --beam 3 --top-k 2048 --max-calls 256 --max-steps 768 --raw-scores --evaluate \
+  --ids v2-test-0061 v2-test-0062
+uv run python experiments/v3_metrics.py --dataset "$DATASET" runs/v3-example
+~~~
+
+--im-recall 控制读音提案，--im-scale 控制输入模型代价，两个开关同时启用时调度还会估计剩余编辑代价。去掉 --input-model 及两个开关可走 V2。v3_metrics.py 接受多个已评价的运行目录，按 ID 交集比较首选及前三读音可达、干净输入误改和带噪音节提案召回。设计与实验细节见 [Structure V3](../52hz-docs/docs/structured-decoding-v3.md) 和 [iter-13](../52hz-docs/docs/iter-13-v3-input-model.md)。
+
 ## 结构化解码原型
 
 使用已有 llama.cpp 服务运行整段带权搜索。实验入口为
