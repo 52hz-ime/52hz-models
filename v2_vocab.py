@@ -6,6 +6,7 @@ import struct
 from collections import defaultdict
 from pathlib import Path
 
+from input_model import proposed_tokens
 from pinyin import CJK, to_keys, units_of
 from experiments.first_stage_search import key_variants
 from experiments.second_stage import InvalidRepresentation, pinyin_moves
@@ -189,6 +190,11 @@ class Vocabulary:
             if len(selected) >= limit:
                 break
             selected[token_id] = rank
+        if hasattr(graph, 'proposals'):
+            # Share the same Chinese quota with the statistical channel.
+            proposed = proposed_tokens(graph, states, self.by_keys)[:min(2, limit)]
+            keep = list(dict.fromkeys(proposed + list(selected)))[:limit]
+            selected = {token_id: (0, 0, self.tokens[token_id].decode()) for token_id in keep}
         ordered_literals = sorted(literals.items(), key=lambda item: item[1])
         shortest = sorted(ordered_literals, key=lambda item: (item[1][0], len(item[1][2]), item[1]))[:1]
         for token_id, rank in ordered_literals[:2] + shortest:

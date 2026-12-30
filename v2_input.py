@@ -67,6 +67,22 @@ class V2InputGraph(InputGraph):
         self.advance_cache = {}
         self.closure_cache = {}
 
+    def use_input_model(self, model, recall, scale):
+        # Normalize the reverse accent relation before either IM consumer sees it.
+        for start, readings in enumerate(self.moves):
+            for reading, moves in readings.items():
+                for index, (end, cost, operation) in enumerate(moves):
+                    typed = self.keys[start:end]
+                    if operation in ('missing', 'extra') and typed in SYLLABLES and reading in accent_partners(typed):
+                        operation, cost = 'accent', ACCENT
+                    if scale:
+                        cost = scale * model.edit_cost(reading, typed, operation)
+                    moves[index] = end, cost, operation
+        if scale:
+            self.skip_cost = scale * model.skip_cost
+        if recall:
+            self.proposals = model.proposals(self)
+
     def closure(self, states):
         if self.closure_cache is None:
             return super().closure(states)
@@ -123,6 +139,8 @@ class V2InputGraph(InputGraph):
         return state.errors <= max(FLOOR, int(SHARE * maximum + 0.5))
 
     def transition(self, state, end, text, reading, cost, operation, tail=''):
+        if operation == 'skip':
+            cost = getattr(self, 'skip_cost', cost)
         # The base graph checks from the reading side. Also check the typed
         # side used for vocabulary retrieval, e.g. zeng -> zheng and ng -> n.
         if operation in ('missing', 'extra'):

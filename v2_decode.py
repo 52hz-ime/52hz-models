@@ -29,6 +29,8 @@ class Config:
     raw_scores: bool = False
     schedule_cost_weight: float = 0.25
     lookahead_fraction: float = 0.25
+    im_recall: bool = False
+    im_scale: float = 0.0
 
     def __post_init__(self):
         if type(self.prune_infeasible) is not bool:
@@ -41,7 +43,7 @@ class Config:
         if type(self.errors) is not int or self.errors < 0:
             raise ValueError('errors must be a nonnegative integer')
         if any(not math.isfinite(value) or value < 0 for value in
-               (self.input_weight, self.copy_weight, self.boundary_weight, self.schedule_cost_weight)):
+               (self.input_weight, self.copy_weight, self.boundary_weight, self.schedule_cost_weight, self.im_scale)):
             raise ValueError('weights must be finite and nonnegative')
         if not math.isfinite(self.lookahead_fraction) or not 0 <= self.lookahead_fraction <= 1:
             raise ValueError('lookahead_fraction must be between zero and one')
@@ -313,13 +315,17 @@ def record_completion(completed, graph, config, endings, text, tokens, lm_score,
         'alignment': list(alignment.path), 'canonical': canonical}
 
 
-def decode(post, row, config=None, lexicon=None, vocabulary=None):
+def decode(post, row, config=None, lexicon=None, vocabulary=None, input_model=None):
     config = config or Config()
     if not isinstance(row.get('keys'), str) or not row['keys'].strip():
         raise ValueError('keys must contain non-space input')
     started = perf_counter()
     graph = V2InputGraph(row['keys'], row.get('context', ''), row.get('memory', []),
                          config.errors, lexicon, config.copy_weight, config.boundary_weight)
+    if config.im_recall or config.im_scale:
+        if input_model is None or (config.im_recall and vocabulary is None):
+            raise ValueError('IM requires a trained model and recall requires a vocabulary')
+        graph.use_input_model(input_model, config.im_recall, config.im_scale)
     model = ForwardModel(post, row.get('context', ''), row.get('memory', []), config)
     if vocabulary is not None:
         model.token_bytes = vocabulary.tokens
@@ -461,6 +467,7 @@ def decode(post, row, config=None, lexicon=None, vocabulary=None):
             candidate['segments'] = vocabulary.group_segments(candidate['segments'], candidate['tokens'])
     return {'segments': candidates[0]['segments'] if candidates else [], 'candidates': candidates,
             'trace': {'model_generation_calls': 0, 'forward_calls': len(model.calls), 'forward': model.calls,
+                      'im_proposals': getattr(graph, 'proposals', None),
                       'score_units': model.score_units,
                       'model_evaluations': model.model_evaluations,
                       'steps': steps, 'limited': limited, 'events': events, 'token_paths': 'canonical_finalists',

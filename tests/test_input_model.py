@@ -1,0 +1,55 @@
+import unittest
+
+from input_model import InputModel
+from tests.test_v2_decode import TokenModel
+from v2_decode import Config, decode
+from v2_input import V2InputGraph
+from v2_vocab import Vocabulary
+
+
+def channel():
+    return InputModel({'version': 'im-v1', 'operations': {'exact': 2000, 'neighbor': 25, 'extra': 5},
+                       'counts': {'dian': {'dian': 1000, 'diqn': 25}, 'shei': {'shei': 1000, 'sheei': 5}}})
+
+
+class InputModelTests(unittest.TestCase):
+    def test_observed_confusions_and_unseen_neighbors_use_different_odds(self):
+        model = channel()
+        self.assertEqual(model.edit_cost('shei', 'shei', 'exact'), 0)
+        seen = model.edit_cost('dian', 'diqn', 'neighbor')
+        unseen = model.edit_cost('dian', 'disn', 'neighbor')
+        self.assertGreater(seen, 0)
+        self.assertLess(seen, unseen)
+        self.assertLess(unseen, model.edit_cost('dian', 'dixn', 'substitute'))
+
+    def test_recall_only_preserves_v2_costs_and_works_with_shared_vocabulary(self):
+        vocab = Vocabulary(['谁'.encode(), '电'.encode(), '丢'.encode(), '地'.encode()])
+        for raw, expected in [('shwi', '谁'), ('diqn', '电')]:
+            graph = V2InputGraph(raw)
+            before = graph.advance(graph.initial(), expected)
+            graph.use_input_model(channel(), True, 0)
+            self.assertEqual(before, graph.advance(graph.initial(), expected))
+            self.assertEqual(vocab.candidates(graph, graph.initial(), 1)[0][1], expected)
+
+    def test_channel_scores_skips_and_preserves_literal_paths(self):
+        model = channel()
+        graph = V2InputGraph('diqn 🧑🏽‍💻')
+        graph.use_input_model(model, False, 0.4)
+        states = graph.complete(graph.advance(graph.initial(), '电🧑🏽‍💻'), 1)
+        best = min(states, key=graph.penalty)
+        self.assertEqual(best.errors, 1)
+        self.assertAlmostEqual(best.cost, 0.4 * model.edit_cost('dian', 'diqn', 'neighbor'))
+        skipped = next(state for state in graph.closure(graph.initial()) if state.position == 1)
+        self.assertEqual(skipped.cost, 0.4 * model.skip_cost)
+
+    def test_decoder_uses_channel_in_final_score(self):
+        post = TokenModel({(): [(1, '电', -0.1)]})
+        config = Config(im_scale=0.4)
+        with self.assertRaises(ValueError):
+            decode(post, {'keys': 'diqn'}, config)
+        model = channel()
+        result = decode(post, {'keys': 'diqn'}, config, input_model=model)
+        best = result['candidates'][0]
+        self.assertAlmostEqual(best['score'], best['lm_score'] + best['eos_score']
+                               - 0.8 * model.edit_cost('dian', 'diqn', 'neighbor'))
+        self.assertEqual(result['trace']['model_generation_calls'], 0)
