@@ -247,6 +247,14 @@ class V2SearchTests(unittest.TestCase):
         self.assertEqual(result['trace']['completed_before_rescore'], 0)
         self.assertFalse(result['trace']['rescore_budget_hit'])
 
+    def test_completed_frontier_is_scored_after_step_budget_is_reached(self):
+        model = TokenModel({(): [(1, '明天', -0.1)], (1,): [(2, '开会', -0.1)]})
+        result = decode(model, {'keys': 'mingtiankaihui'}, Config(max_calls=16, max_steps=2))
+        self.assertEqual(result['candidates'][0]['text'], '明天开会')
+        self.assertTrue(result['candidates'][0]['canonical'])
+        self.assertEqual(result['trace']['search_stop'], 'step_budget')
+        self.assertGreater(result['trace']['recovered_completions'], 0)
+
     def test_a_required_digit_outside_top_k_can_complete_the_sentence(self):
         model = TokenModel({(): [(1, '请把', -0.3)], (1,): [(2, '我', -0.1), (3, '3', -20.0)]})
 

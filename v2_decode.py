@@ -282,9 +282,12 @@ def decode(post, row, config=None, lexicon=None, vocabulary=None):
     completed, events = {}, []
     steps, limited, bound_pruned = 0, False, 0
     search_stop = 'agenda_exhausted'
+    following = []
+    hypothesis = None
     model.reserved = min(32, config.max_calls // 4)
     try:
         while agenda and steps < config.max_steps:
+            following = []
             graph.begin_expansion()
             hypothesis = pop_best(agenda, graph, config)
             steps += 1
@@ -368,6 +371,22 @@ def decode(post, row, config=None, lexicon=None, vocabulary=None):
         limited = True
         search_stop = 'forward_budget'
     model.reserved = 0
+    recovered = 0
+    # A model query can exhaust the budget after earlier extensions have already
+    # completed. Retain them and finish queued full paths with the reserved budget.
+    for branch in following:
+        enqueue(agenda, branch, graph, config)
+    frontier = [item for bucket in agenda.values() for item in bucket.values()]
+    if hypothesis is not None:
+        frontier.append(hypothesis)
+    for item in frontier:
+        if item.pending or not item.text:
+            continue
+        endings = graph.complete(item.states, len(CJK.findall(item.text)))
+        if not endings or item.text in completed:
+            continue
+        record_completion(completed, graph, config, endings, item.text, item.tokens, item.lm_score, 0.0)
+        recovered += 1
     candidates = sorted(completed.values(), key=lambda item: (-item['score'], item['text']))[:config.beam]
     finalists_before_rescore = len(candidates)
     scored_candidates = []
@@ -400,6 +419,7 @@ def decode(post, row, config=None, lexicon=None, vocabulary=None):
                       'search_stop': search_stop, 'infeasible_pruned': graph.infeasible_pruned,
                       'completed_before_rescore': len(completed), 'finalists_before_rescore': finalists_before_rescore,
                       'rescore_budget_hit': rescore_budget_hit,
+                      'recovered_completions': recovered,
                       'vocabulary_index': vocabulary is not None,
                       'vocabulary_sha256': vocabulary.fingerprint if vocabulary is not None else None,
                       'ms': round((perf_counter() - started) * 1000), 'config': config.__dict__}}
