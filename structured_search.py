@@ -160,16 +160,9 @@ def extensions(model, graph, hypothesis, settings):
         if len(following) >= settings.beam or len(alternatives) < count:
             break
         count *= 4
-    buckets = {}
-    for branch in following:
-        for position in {state.position for state in branch.alignments}:
-            buckets.setdefault(position, []).append(branch)
-    retained = {}
-    for bucket in buckets.values():
-        bucket.sort(key=lambda item: (-item.score, item.tokens))
-        for branch in bucket[:settings.beam]:
-            retained[branch.tokens] = branch
-    return list(retained.values())
+    # enqueue scores each input position using only the alignments at that position.
+    # A cheaper alignment elsewhere must not evict a better prefix from this beam.
+    return following
 
 
 def candidate_record(hypothesis, alignment, eos_score, settings, source):
@@ -206,6 +199,24 @@ def enqueue(agenda, hypothesis, graph, settings, events):
         if removed:
             events.append({'position': position, 'offered': hypothesis.text,
                            'kept': [item.text for item in bucket], 'pruned': [item.text for item in removed]})
+
+
+def take_hypothesis(agenda, graph, settings):
+    """Expand the most promising token prefix with all of its retained alignments."""
+    best = min((item for bucket in agenda.values() for item in bucket),
+               key=lambda item: (-(item.lm_score - settings.input_weight * min(state.cost for state in item.alignments)),
+                                 -max(state.position for state in item.alignments), item.tokens))
+    states = []
+    for position, bucket in list(agenda.items()):
+        states.extend(state for item in bucket if item.tokens == best.tokens for state in item.alignments)
+        remaining = [item for item in bucket if item.tokens != best.tokens]
+        if remaining:
+            agenda[position] = remaining
+        else:
+            del agenda[position]
+    alignments = graph.merge(states)
+    score = best.lm_score - settings.input_weight * min(map(alignment_cost, alignments))
+    return Hypothesis(best.tokens, best.text, best.pending, best.lm_score, alignments, score)
 
 
 def search(post, fields, settings, propose=None):
@@ -249,50 +260,54 @@ def search(post, fields, settings, propose=None):
             proposal_trace['error'] = proposal['error']
     model.reserved = min(settings.beam, settings.max_calls // 4)
     try:
-        for steps in range(1, settings.max_steps + 1):
-            position = min(agenda)
-            beam = agenda.pop(position)
-            for hypothesis in beam:
-                # Future log probabilities and edit costs can only lower this bound.
-                upper_bound = hypothesis.lm_score - settings.input_weight * min(state.cost for state in hypothesis.alignments)
-                scores = sorted((item['score'] for item in completed.values()), reverse=True)
-                incumbent = scores[settings.retain - 1] if len(scores) >= settings.retain else -math.inf
-                if upper_bound < incumbent:
-                    bound_pruned += 1
-                    events.append({'position': position, 'pruned': [hypothesis.text],
-                                   'reason': 'score_bound', 'upper_bound': upper_bound, 'threshold': incumbent})
-                    continue
-                syllables = len(CJK.findall(hypothesis.text))
-                endings = graph.complete(hypothesis.alignments, syllables) if not hypothesis.pending and hypothesis.text else []
-                if endings:
-                    alignment = min(endings, key=alignment_cost)
-                    end_token = model.completion(hypothesis.tokens, settings.probabilities)
-                    keep_candidate(completed, candidate_record(hypothesis, alignment, end_token['logprob'], settings, 'beam'))
-                active = [state for state in hypothesis.alignments if state.position < len(graph.keys)]
-                if active:
-                    hypothesis.alignments = active
-                    options = extensions(model, graph, hypothesis, settings)
-                    for word in graph.word_options(position, settings.words) if settings.words and not hypothesis.pending else ():
-                        states = graph.advance(hypothesis.alignments, word)
-                        if not states:
-                            continue
-                        tokens, word_score, eos = model.score_text(hypothesis.tokens, word)
-                        text = hypothesis.text + word
-                        states = graph.rescore_readings(states, text)
-                        branch = Hypothesis(hypothesis.tokens + tokens, text, b'', hypothesis.lm_score + word_score,
-                                            states, 0)
-                        options.append(branch)
-                        endings = graph.complete(states, len(CJK.findall(text)))
-                        if endings:
-                            keep_candidate(completed, candidate_record(branch, min(endings, key=alignment_cost), eos, settings, 'word'))
-                    events.append({'position': position, 'expanded': hypothesis.text,
-                                   'extensions': [item.text for item in options]})
-                    for branch in options:
-                        enqueue(agenda, branch, graph, settings, events)
-            if not agenda:
-                break
-        else:
-            limited = bool(agenda)
+        while agenda and steps < settings.max_steps:
+            steps += 1
+            hypothesis = take_hypothesis(agenda, graph, settings)
+            position = min(state.position for state in hypothesis.alignments)
+            syllables = len(CJK.findall(hypothesis.text))
+            endings = graph.complete(hypothesis.alignments, syllables) if not hypothesis.pending and hypothesis.text else []
+            if endings:
+                alignment = min(endings, key=alignment_cost)
+                end_token = model.completion(hypothesis.tokens, settings.probabilities)
+                keep_candidate(completed, candidate_record(hypothesis, alignment, end_token['logprob'], settings, 'beam'))
+            # Future log probabilities and edit costs can only lower this bound.
+            upper_bound = hypothesis.lm_score - settings.input_weight * min(state.cost for state in hypothesis.alignments)
+            scores = sorted((item['score'] for item in completed.values()), reverse=True)
+            incumbent = scores[settings.retain - 1] if len(scores) >= settings.retain else -math.inf
+            if upper_bound < incumbent:
+                bound_pruned += 1
+                events.append({'position': position, 'pruned': [hypothesis.text],
+                               'reason': 'score_bound', 'upper_bound': upper_bound, 'threshold': incumbent})
+                continue
+            active = [state for state in hypothesis.alignments if state.position < len(graph.keys)]
+            if active:
+                hypothesis.alignments = active
+                options = extensions(model, graph, hypothesis, settings)
+                words = {}
+                if settings.words and not hypothesis.pending:
+                    positions = dict.fromkeys(state.position for state in sorted(active, key=alignment_cost))
+                    for start in positions:
+                        words.update(dict.fromkeys(graph.word_options(start, settings.words)))
+                        if len(words) >= settings.words:
+                            break
+                for word in list(words)[:settings.words]:
+                    states = graph.advance(hypothesis.alignments, word)
+                    if not states:
+                        continue
+                    tokens, word_score, eos = model.score_text(hypothesis.tokens, word)
+                    text = hypothesis.text + word
+                    states = graph.rescore_readings(states, text)
+                    branch = Hypothesis(hypothesis.tokens + tokens, text, b'', hypothesis.lm_score + word_score,
+                                        states, 0)
+                    options.append(branch)
+                    endings = graph.complete(states, len(CJK.findall(text)))
+                    if endings:
+                        keep_candidate(completed, candidate_record(branch, min(endings, key=alignment_cost), eos, settings, 'word'))
+                events.append({'position': position, 'expanded': hypothesis.text,
+                               'extensions': [item.text for item in options]})
+                for branch in options:
+                    enqueue(agenda, branch, graph, settings, events)
+        limited = bool(agenda)
     except SearchLimit:
         limited = True
     model.reserved = 0
@@ -311,7 +326,7 @@ def search(post, fields, settings, propose=None):
              'model_calls': model.calls, 'steps': steps, 'limited': limited,
              'beam': settings.beam, 'max_errors': settings.errors, 'input_weight': settings.input_weight,
              'alignment_aggregation': 'best_path', 'token_aggregation': 'best_path',
-             'pruning': 'input_position_beam', 'confidence_calibrated': False,
+             'pruning': 'best_first_position_beam', 'confidence_calibrated': False,
              'conditioned_on_keys': bool(settings.conditioned), 'word_expansions': settings.words,
              'proposal': proposal_trace, 'events': events, 'bound_pruned': bound_pruned,
              'retain': settings.retain,

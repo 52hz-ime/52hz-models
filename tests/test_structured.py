@@ -6,8 +6,8 @@ from pathlib import Path
 from unittest.mock import patch
 
 from infer import predict
-from structured_input import InputGraph, ReadingLexicon, constraints_for, readings_for
-from structured_search import Hypothesis, Settings, decoded_piece, enqueue, search, structured
+from structured_input import Alignment, InputGraph, ReadingLexicon, constraints_for, readings_for
+from structured_search import Hypothesis, LanguageModel, Settings, decoded_piece, enqueue, extensions, search, structured, take_hypothesis
 
 
 USER_SEARCH_CASE = next(json.loads(line) for line in
@@ -161,6 +161,47 @@ class StructuredSearchTests(unittest.TestCase):
             enqueue(agenda, Hypothesis((token,), text, b'', -0.1, states, 0), graph, Settings(beam=1), events)
         self.assertTrue(any(item.text == '明' for item in agenda[4]))
         self.assertTrue(any(item.text == '明天' for item in agenda[8]))
+
+    def test_token_prefix_is_expanded_once_with_all_retained_input_positions(self):
+        graph = InputGraph('mingtian')
+        agenda, events = {}, []
+        states = graph.advance(graph.initial(), '明')
+        enqueue(agenda, Hypothesis((1,), '明', b'', -0.1, states, 0), graph, Settings(), events)
+        positions = set(agenda)
+        self.assertGreater(len(positions), 1)
+        hypothesis = take_hypothesis(agenda, graph, Settings())
+        self.assertEqual({state.position for state in hypothesis.alignments}, positions)
+        self.assertEqual(agenda, {})
+
+    def test_best_first_expansion_accounts_for_input_cost_and_can_advance_a_long_prefix(self):
+        graph = InputGraph('mingtian')
+        agenda = {2: [Hypothesis((1,), '名', b'', -0.1, [Alignment(position=2, cost=2)], -4.1)],
+                  8: [Hypothesis((2,), '明天', b'', -0.5, [Alignment(position=8)], -0.5)]}
+        hypothesis = take_hypothesis(agenda, graph, Settings())
+        self.assertEqual(hypothesis.text, '明天')
+        self.assertEqual(set(agenda), {2})
+
+    def test_small_call_budget_reaches_the_best_long_prefix_before_shorter_distractors(self):
+        model = FakeModel({(): [(1, '明天', -0.1), (2, '名', -0.4)],
+                           (1,): [(3, '开会', -0.1)]})
+        candidates, trace = search(model, {'keys': 'mingtiankaihui'}, Settings(max_calls=3, words=0))
+        self.assertEqual(candidates[0]['text'], '明天开会')
+        self.assertLessEqual(trace['model_calls'], 3)
+
+    def test_extensions_use_the_cost_at_each_input_position_before_beam_pruning(self):
+        graph = InputGraph('nihao')
+        states = {'你': [Alignment(position=2), Alignment(position=3, cost=2)],
+                  '好': [Alignment(position=3)]}
+        model = FakeModel({(): [(1, '你', -0.1), (2, '好', -1.0)]})
+        with patch.object(graph, 'advance', side_effect=lambda previous, text: states[text]), \
+                patch.object(graph, 'rescore_readings', side_effect=lambda matches, text: matches):
+            options = extensions(LanguageModel(model, {'keys': 'nihao'}, Settings()),
+                                 graph, Hypothesis((), '', b'', 0, graph.initial(), 0), Settings(beam=1))
+        agenda, events = {}, []
+        for branch in options:
+            enqueue(agenda, branch, graph, Settings(beam=1), events)
+        self.assertEqual(agenda[2][0].text, '你')
+        self.assertEqual(agenda[3][0].text, '好')
 
     def test_complete_proposal_is_scored_and_survives_budget_exhaustion(self):
         model = FakeModel({(): [(1, '你好', -0.1)]})
